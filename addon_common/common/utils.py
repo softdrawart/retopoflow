@@ -390,12 +390,28 @@ def iter_running_sum(lw):
         s += w
         yield (w,s)
 
+def enumerate_direction(l, forward):
+    if forward: yield from enumerate(l)
+    else: yield from enumerate_reversed(l)
+
+def enumerate_reversed(l):
+    n = len(l)
+    yield from ((i,l[i]) for i in range(n - 1, -1, -1))
+
 def iter_pairs(items, wrap, repeat=False):
     if not items: return
     while True:
-        for i0,i1 in zip(items[:-1],items[1:]): yield i0,i1
+        yield from zip(items[:-1], items[1:])
         if wrap: yield items[-1],items[0]
         if not repeat: return
+
+def rip(zipped):
+    # inverse of zip
+    # zip([1,2], [3,4])   => [(1,3), (2,4)]  (technically, zip is a generator)
+    # rip([(1,3), (2,4)]) => [1,2], [3,4]
+    # return zip(*zipped)  # returns wrong type
+    return map(list, zip(*zipped))
+    # return ([a for (a,_) in zipped], [b for (_,b) in zipped])
 
 def rotate_cycle(cycle, offset):
     l = len(cycle)
@@ -426,6 +442,12 @@ def get_matrices(ob):
     mx = ob.matrix_world
     imx = mx.inverted_safe()
     return (mx, imx)
+
+# returns items in exactly the same order, but keeps only first instance if duplicates are found
+def dedup(*items):
+    l = len(items)
+    numbered = { item:(l - i - 1) for (i, item) in enumerate(items[::-1]) }   # update in reverse order so earlier items overwrite later ones
+    return [ item for (i, item) in enumerate(items) if i == numbered[item] ]
 
 
 class AddonLocator(object):

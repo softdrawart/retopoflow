@@ -1,9 +1,9 @@
 '''
-Copyright (C) 2023 CG Cookie
+Copyright (C) 2024 CG Cookie
 http://cgcookie.com
 hello@cgcookie.com
 
-Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
+Created by Jonathan Denning, Jonathan Lampel
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -19,227 +19,246 @@ Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 '''
 
-from ..rftool import RFTool
-from ..rfwidgets.rfwidget_default import RFWidget_Default_Factory
-from ..rfwidgets.rfwidget_brushfalloff import RFWidget_BrushFalloff_Factory
+import blf
+import bmesh
+import bpy
+import gpu
+import os
+from itertools import chain
+from random import random
+from bmesh.types import BMVert, BMEdge, BMFace
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Vector, Matrix
+from mathutils.bvhtree import BVHTree
 
-from ...addon_common.common.drawing import (
-    CC_DRAW,
+import math
+import time
+from typing import List
+from enum import Enum
+
+from ..rftool_base import RFTool_Base
+from ..rfbrush_base import RFBrush_Base
+from ..common.bmesh import get_bmesh_emesh, NearestBMVert
+from ..common.drawing import (
+    Drawing,
     CC_2D_POINTS,
-    CC_2D_LINES, CC_2D_LINE_LOOP,
-    CC_2D_TRIANGLES, CC_2D_TRIANGLE_FAN,
+    CC_2D_LINES,
+    CC_2D_LINE_STRIP,
+    CC_2D_LINE_LOOP,
+    CC_2D_TRIANGLES,
+    CC_2D_TRIANGLE_FAN,
+    CC_3D_TRIANGLES,
+)
+from ..common.icons import get_path_to_blender_icon
+from ..common.operator import RFOperator, wrap_property, chain_rf_keymaps, execute_operator, poll_retopoflow
+from ..common.raycast import raycast_valid_sources, raycast_point_valid_sources, size2D_to_size, vec_forward, mouse_from_event
+from ..common.maths import view_forward_direction, lerp
+from ...addon_common.common import bmesh_ops as bmops
+from ...addon_common.common.blender_cursors import Cursors
+from ...addon_common.common.maths import Color, Frame
+from ...addon_common.common.resetter import Resetter
+from ...addon_common.common.blender import get_path_from_addon_common
+from ...addon_common.common import gpustate
+from ...addon_common.common.colors import Color4
+from ...addon_common.common.maths import clamp, Direction, Vec, Point, Point2D, Vec2D
+from ...addon_common.common.utils import iter_pairs
+from ...addon_common.common.timerhandler import TimerHandler
+
+from .tweak_logic import Tweak_Logic
+
+from ..rfoperators.quickswitch import RFOperator_Relax_QuickSwitch
+from ..rfoperators.maximize_watcher import RFOperator_MaximizeWatcher
+from ..rfoperators.topo_rotate import RFOperator_TopoRotate
+from ..rfbrushes.falloff_brush import create_falloff_brush
+
+from ..rfpanels.mesh_cleanup_panel import draw_cleanup_panel
+from ..rfpanels.masking_panel import draw_masking_panel
+from ..rfpanels.mirror_panel import draw_mirror_panel, draw_mirror_popover
+from ..rfpanels.general_panel import draw_general_panel
+from ..rfpanels.help_panel import draw_help_panel
+from ..common.interface import draw_line_separator
+
+from ..preferences import RF_Prefs
+
+RFBrush_Tweak, RFOperator_TweakBrush_Adjust = create_falloff_brush(
+    'tweak_brush',
+    'Tweak Brush',
+    radius=100,
+    color=Color.from_ints(255, 145,  0, 255),
+    fn_disable=lambda event: event.shift and not event.ctrl,
 )
 
-from ...addon_common.common.boundvar import BoundBool, BoundInt, BoundFloat, BoundString
-from ...addon_common.common.profiler import profiler
-from ...addon_common.common.maths import Point, Point2D, Vec2D, Color, closest_point_segment
-from ...addon_common.common.fsm import FSM
-from ...addon_common.common.globals import Globals
-from ...addon_common.common.utils import iter_pairs, delay_exec
-from ...addon_common.common.blender import tag_redraw_all
+class RFOperator_Tweak(RFOperator):
+    bl_idname = "retopoflow.tweak"
+    bl_label = 'Tweak'
+    bl_description = 'Tweak the vertex positions'
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "TOOLS"
+    bl_options = {'UNDO', 'INTERNAL'}
 
-from ...config.options import options, themes
+    rf_keymaps = [
+        (bl_idname, {'type': 'LEFTMOUSE', 'value': 'PRESS'}, {'km_context': 'init', 'km_label': 'Tweak'}),
+    ]
+    rf_status = ['LMB: Tweak']
 
-
-class Tweak(RFTool):
-    name        = 'Tweak'
-    description = 'Adjust vertex positions with a smooth brush'
-    icon        = 'tweak-icon.png'
-    help        = 'tweak.md'
-    shortcut    = 'tweak tool'
-    quick_shortcut = 'tweak quick'
-    statusbar   = '{{brush}} Tweak\t{{brush alt}} Tweak selection\t{{brush radius}} Brush size\t{{brush strength}} Brush strength\t{{brush falloff}} Brush falloff'
-    ui_config   = 'tweak_options.html'
-
-    RFWidget_Default      = RFWidget_Default_Factory.create()
-    RFWidget_BrushFalloff = RFWidget_BrushFalloff_Factory.create(
-        'Tweak brush',
-        BoundInt('''options['tweak radius']''', min_value=1),
-        BoundFloat('''options['tweak falloff']''', min_value=0.00, max_value=100.0),
-        BoundFloat('''options['tweak strength']''', min_value=0.01, max_value=1.0),
-        fill_color=themes['tweak'],
+    brush_radius: wrap_property(
+        RFBrush_Tweak, 'radius', 'int',
+        name='Radius',
+        description='Radius of the brush in Blender UI units before it gets projected onto the mesh',
+        subtype='PIXEL',
+        min=1,
+        max=1000,
+        default=100,
+    )
+    brush_falloff: wrap_property(
+        RFBrush_Tweak, 'falloff', 'float',
+        name='Falloff',
+        description='How much strength the outside of the brush has as compared to the center',
+        min=0.0,
+        max=1.00,
+        default=1.00,
+    )
+    brush_strength: wrap_property(
+        RFBrush_Tweak, 'strength', 'float',
+        name='Strength',
+        description='Strength of the brush',
+        min=0.01,
+        max=1.00,
+        default=0.75,
     )
 
-    @RFTool.on_init
-    def init(self):
-        self.rfwidgets = {
-            'default':     self.RFWidget_Default(self),
-            'brushstroke': self.RFWidget_BrushFalloff(self),
-        }
-        self.rfwidget = None
+    def init(self, context, event):
+        # print(f'STARTING POLYPEN')
+        RFTool_Tweak.rf_brush.update(context, event, force=True)
+        self.logic = Tweak_Logic(context, event, RFTool_Tweak.rf_brush, self)
+        self.tickle(context)
+        self.timer = TimerHandler(120, context=context, enabled=True)
 
-    def reset_current_brush(self):
-        options.reset(keys={'tweak radius', 'tweak falloff', 'tweak strength'})
-        self.document.body.getElementById(f'tweak-current-radius').dirty(cause='copied preset to current brush')
-        self.document.body.getElementById(f'tweak-current-strength').dirty(cause='copied preset to current brush')
-        self.document.body.getElementById(f'tweak-current-falloff').dirty(cause='copied preset to current brush')
-
-    def update_preset_name(self, n):
-        name = options[f'tweak preset {n} name']
-        self.document.body.getElementById(f'tweak-preset-{n}-summary').innerText = f'Preset: {name}'
-
-    def copy_current_to_preset(self, n):
-        options[f'tweak preset {n} radius']   = options['tweak radius']
-        options[f'tweak preset {n} strength'] = options['tweak strength']
-        options[f'tweak preset {n} falloff']  = options['tweak falloff']
-        self.document.body.getElementById(f'tweak-preset-{n}-radius').dirty(cause='copied current brush to preset')
-        self.document.body.getElementById(f'tweak-preset-{n}-strength').dirty(cause='copied current brush to preset')
-        self.document.body.getElementById(f'tweak-preset-{n}-falloff').dirty(cause='copied current brush to preset')
-
-    def copy_preset_to_current(self, n):
-        options['tweak radius']   = options[f'tweak preset {n} radius']
-        options['tweak strength'] = options[f'tweak preset {n} strength']
-        options['tweak falloff']  = options[f'tweak preset {n} falloff']
-        self.document.body.getElementById(f'tweak-current-radius').dirty(cause='copied preset to current brush')
-        self.document.body.getElementById(f'tweak-current-strength').dirty(cause='copied preset to current brush')
-        self.document.body.getElementById(f'tweak-current-falloff').dirty(cause='copied preset to current brush')
-
-    @RFTool.on_ui_setup
-    def ui(self):
-        self.update_preset_name(1)
-        self.update_preset_name(2)
-        self.update_preset_name(3)
-        self.update_preset_name(4)
-
-    @RFTool.on_reset
     def reset(self):
-        self.sel_only = False
+        pass
 
-    @FSM.on_state('main')
-    def main(self):
-        if self.actions.using_onlymods(['brush', 'brush alt', 'brush radius', 'brush falloff', 'brush strength']):
-            self.set_widget('brushstroke')
+    def update(self, context, event):
+        self.logic.update(context, event)
+
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            return {'FINISHED'}
+
+        if event.value == 'PRESS' and event.type in {'RIGHTMOUSE', 'ESC'}:
+            # Should this undo or just stop?
+            self.logic.cancel(context)
+            return {'CANCELLED'}
+
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            context.area.tag_redraw()
+            return {'PASS_THROUGH'}
+
+        return {'RUNNING_MODAL'} # allow other operators, such as UNDO!!!
+
+    def finish(self, context):
+        self.timer.stop()
+
+    def draw_postpixel(self, context):
+        if not self.RFCore.is_current_area(context): return
+        # self.logic.draw(context)
+
+
+@execute_operator('switch_to_tweak', 'RetopoFlow: Switch to Tweak', fn_poll=poll_retopoflow)
+def switch_rftool(context):
+    RFTool_Tweak.activate_tool(context)
+
+
+class RFTool_Tweak(RFTool_Base):
+    bl_idname = "retopoflow.tweak"
+    bl_label = "Tweak"
+    bl_description = "Tweak the vertex positions"
+    bl_icon = get_path_to_blender_icon('tweak')
+    bl_widget = None
+    bl_operator = 'retopoflow.tweak'
+
+    rf_brush = RFBrush_Tweak()
+
+    props = None  # needed to reset properties
+
+    bl_keymap = chain_rf_keymaps(
+        RFOperator_Tweak,
+        RFOperator_MaximizeWatcher,
+        RFOperator_TweakBrush_Adjust,
+        RFOperator_TopoRotate,
+        RFOperator_Relax_QuickSwitch,
+    )
+
+    def draw_settings(context, layout, tool):
+        props_tweak = tool.operator_properties(RFOperator_Tweak.bl_idname)
+        RFTool_Tweak.props = props_tweak
+        props_scene = context.scene.retopoflow
+        prefs = RF_Prefs.get_prefs(context)
+
+        # TOOL_HEADER: 3d view > toolbar
+        # UI: 3d view > n-panel
+        # WINDOW: properties > tool
+        if context.region.type == 'TOOL_HEADER':
+            layout.label(text="Brush:")
+            layout.prop(props_tweak, 'brush_radius')
+            layout.prop(props_tweak, 'brush_strength', slider=True)
+            layout.prop(props_tweak, 'brush_falloff', slider=True)
+            if prefs.expand_masking:
+                draw_line_separator(layout)
+                layout.row(heading='Selected:', align=True).prop(props_scene, 'mask_selected', expand=True, icon_only=True)
+                layout.separator()
+                layout.row(heading='Boundary:', align=True).prop(props_scene, 'mask_boundary', expand=True, icon_only=True)
+                # layout.prop(props_scene, 'mask_symmetry', text="Symmetry")  # TODO: Implement
+                layout.separator()
+                if prefs.setup_pinning:
+                    row = layout.row(align=True)
+                    row.operator('retopoflow.pinverts', text='', icon='PINNED')
+                    row.operator('retopoflow.unpinverts', text='', icon='UNPINNED')
+                    row.popover('RF_PT_Pinning', text='Masking')
+                else:
+                    layout.popover('RF_PT_Pinning', text='Masking')
+            else:
+                layout.popover('RF_PT_Masking')
+            draw_line_separator(layout)
+            row = layout.row(align=True)
+            row.popover('RF_PT_MeshCleanup', text='Clean Up')
+            row.operator("retopoflow.meshcleanup", text='', icon='PLAY').affect_all=False
+            draw_mirror_popover(context, layout)
+            if prefs.expand_offset:
+                layout.prop(context.scene.retopoflow, 'retopo_offset', text='Overlay Offset')
+            layout.popover('RF_PT_General', text='', icon='OPTIONS')
+            layout.popover('RF_PT_Help', text='', icon='INFO_LARGE' if bpy.app.version >= (4,3,0) else 'INFO')
+
+        elif context.region.type in {'UI', 'WINDOW'}:
+            header, panel = layout.panel(idname='tweak_brush_panel', default_closed=False)
+            header.label(text="Brush")
+            if panel:
+                panel.prop(props_tweak, 'brush_radius')
+                panel.prop(props_tweak, 'brush_strength', slider=True)
+                panel.prop(props_tweak, 'brush_falloff', slider=True)
+            draw_masking_panel(context, layout)
+            draw_cleanup_panel(context, layout)
+            draw_mirror_panel(context, layout)
+            draw_general_panel(context, layout)
+            draw_help_panel(context, layout)
+
         else:
-            self.set_widget('default')
+            print(f'RFTool_Tweak.draw_settings: {context.region.type=}')
 
-        if self.rfcontext.actions.pressed(['brush', 'brush alt'], unpress=False):
-            self.sel_only = self.rfcontext.actions.using('brush alt')
-            self.rfcontext.actions.unpress()
-            return 'move'
+    @classmethod
+    def activate(cls, context):
+        # TODO: some of the following might not be needed since we are creating our
+        #       own transform operators
+        cls.rf_brush.set_operator(RFOperator_Tweak)
 
-        if self.rfcontext.actions.pressed('pie menu alt0', unpress=False):
-            def callback(option):
-                if option is None: return
-                self.copy_preset_to_current(option)
-            self.rfcontext.show_pie_menu([
-                (f'Preset: {options["tweak preset 1 name"]}', 1),
-                (f'Preset: {options["tweak preset 2 name"]}', 2),
-                (f'Preset: {options["tweak preset 3 name"]}', 3),
-                (f'Preset: {options["tweak preset 4 name"]}', 4),
-            ], callback)
-            return
+        prefs = RF_Prefs.get_prefs(context)
+        cls.resetter = Resetter('Tweak')
+        if prefs.setup_automerge:
+            cls.resetter['context.tool_settings.use_mesh_automerge'] = False
+        if prefs.setup_snapping:
+            # cls.resetter['context.tool_settings.snap_elements_base'] = {'VERTEX'}
+            cls.resetter.store('context.tool_settings.snap_elements_base')
+            cls.resetter['context.tool_settings.snap_elements_individual'] = {'FACE_NEAREST'}
 
-
-    @FSM.on_state('move', 'can enter')
-    def move_can_enter(self):
-        radius = self.rfwidgets['brushstroke'].get_scaled_radius()
-        nearest = self.rfcontext.nearest_verts_mouse(radius)
-        if not nearest: return False
-
-    @FSM.on_state('move', 'enter')
-    def move_enter(self):
-        # gather options
-        opt_mask_boundary = options['tweak mask boundary']
-        opt_mask_symmetry = options['tweak mask symmetry']
-        opt_mask_occluded = options['tweak mask occluded']
-        opt_mask_selected = options['tweak mask selected']
-
-        Point_to_Point2D = self.rfcontext.Point_to_Point2D
-        hit_pos = self.rfcontext.get_point3D(self.actions.mouse)
-        def get_strength_dist(bmv):
-            return self.rfwidgets['brushstroke'].get_strength_dist((bmv.co - hit_pos).length)
-        is_visible = self.rfcontext.gen_is_visible(occlusion_test_override=True)  # always perform occlusion test
-        is_bmvert_visible = lambda bmv: is_visible(bmv.co, bmv.normal)
-        def on_planes(bmv):
-            return self.rfcontext.symmetry_planes_for_point(bmv.co) if opt_mask_symmetry == 'maintain' else None
-
-        # get all verts under brush
-        radius = self.rfwidgets['brushstroke'].get_scaled_radius()
-        nearest = self.rfcontext.nearest_verts_mouse(radius)
-        self.bmverts = [ bmv for (bmv, _) in nearest ]
-        # filter verts based on options
-        if self.sel_only:                  self.bmverts = [bmv for bmv in self.bmverts if bmv.select]
-        if opt_mask_boundary == 'exclude': self.bmverts = [bmv for bmv in self.bmverts if not bmv.is_on_boundary()]
-        if opt_mask_symmetry == 'exclude': self.bmverts = [bmv for bmv in self.bmverts if not bmv.is_on_symmetry_plane()]
-        if opt_mask_occluded == 'exclude': self.bmverts = [bmv for bmv in self.bmverts if is_bmvert_visible(bmv)]
-        if opt_mask_selected == 'exclude': self.bmverts = [bmv for bmv in self.bmverts if not bmv.select]
-        if opt_mask_selected == 'only':    self.bmverts = [bmv for bmv in self.bmverts if bmv.select]
-
-        self.bmvert_data = [
-            (bmv, on_planes(bmv), Point_to_Point2D(bmv.co), Point(bmv.co), get_strength_dist(bmv))
-            for bmv in self.bmverts
-        ]
-
-        if opt_mask_boundary == 'slide':
-            self._boundary = [(bme.verts[0].co, bme.verts[1].co) for bme in self.rfcontext.iter_edges() if not bme.is_manifold]
-        else:
-            self._boundary = []
-
-        self.bmfaces = set([f for bmv,_ in nearest for f in bmv.link_faces])
-        self.mousedown = self.rfcontext.actions.mouse
-        self._timer = self.actions.start_timer(120.0)
-
-        self.rfcontext.split_target_visualization(verts=self.bmverts)
-        self.rfcontext.undo_push('tweak move')
-
-    @FSM.on_state('move')
-    def move(self):
-        if self.rfcontext.actions.released(['brush','brush alt']):
-            return 'main'
-
-        if self.rfcontext.actions.pressed('cancel'):
-            self.rfcontext.undo_cancel()
-            self.actions.unuse('brush', ignoremods=True, ignoremulti=True)
-            self.actions.unuse('brush alt', ignoremods=True, ignoremulti=True)
-            return 'main'
-
-    @RFTool.on_events('mouse move')
-    @RFTool.once_per_frame
-    @FSM.onlyinstate('move')
-    @RFTool.dirty_when_done
-    def move_doit(self):
-        if self.actions.mouse_prev == self.actions.mouse: return
-
-        opt_mask_boundary = options['tweak mask symmetry']
-        opt_mask_boundary = options['tweak mask boundary']
-
-        delta = Vec2D(self.rfcontext.actions.mouse - self.mousedown)
-        set2D_vert = self.rfcontext.set2D_vert
-        snap_vert = self.rfcontext.snap_vert
-        update_face_normal = self.rfcontext.update_face_normal
-
-        for (bmv, sympl, xy, xyz, strength) in self.bmvert_data:
-            if not bmv.is_valid: continue
-            co2D = xy + delta * strength
-            match options['tweak mode']:
-                case 'snap':
-                    dist = self.rfcontext.Point_to_depth(xyz)
-                    bmv.co = self.rfcontext.Point2D_to_Point(co2D, dist)
-                    snap_vert(bmv, snap_to_symmetry=sympl)
-                case 'raycast':
-                    set2D_vert(bmv, co2D, sympl)
-                case _:
-                    assert False, f'Invalid tweak mode {options["tweak mode"]}'
-
-
-            if opt_mask_boundary == 'slide' and bmv.is_on_boundary():
-                co = bmv.co
-                p, d = None, None
-                for (v0, v1) in self._boundary:
-                    p_ = closest_point_segment(co, v0, v1)
-                    d_ = (p_ - co).length
-                    if p is None or d_ < d: p, d = p_, d_
-                if p is not None:
-                    bmv.co = p
-                    self.rfcontext.snap_vert(bmv)
-
-        for bmf in self.bmfaces:
-            if not bmf.is_valid: continue
-            update_face_normal(bmf)
-
-        tag_redraw_all('Tweak mouse move')
-
-    @FSM.on_state('move', 'exit')
-    def move_exit(self):
-        self.rfcontext.clear_split_target_visualization()
-        self._timer.done()
+    @classmethod
+    def deactivate(cls, context):
+        cls.resetter.reset()
+        cls.rf_brush.stop()

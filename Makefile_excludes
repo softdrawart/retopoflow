@@ -1,5 +1,7 @@
 __pycache__
 
+/retopoflow3
+
 /debug.txt
 
 test-models
@@ -66,5 +68,3 @@ issues/
 
 docs/
 docs_config/
-
-retopoflow3

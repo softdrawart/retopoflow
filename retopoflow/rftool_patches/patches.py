@@ -1,9 +1,9 @@
 '''
-Copyright (C) 2023 CG Cookie
+Copyright (C) 2025 CG Cookie
 http://cgcookie.com
 hello@cgcookie.com
 
-Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
+Created by Jonathan Denning, Jonathan Lampel
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -20,773 +20,1232 @@ Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
 '''
 
 import os
-import math
+import time
+import random
 from itertools import chain
+from math import sqrt, atan2, radians, cos, sin, pi
+from enum import Enum
 
-from ..rftool import RFTool
-from ..rfwidgets.rfwidget_default import RFWidget_Default_Factory
-from ..rfwidgets.rfwidget_hidden import RFWidget_Hidden_Factory
+import bpy
+from mathutils import Vector
+from bpy_extras.view3d_utils import location_3d_to_region_2d
 
-from ...addon_common.common.drawing import (
-    CC_DRAW,
-    CC_2D_POINTS,
-    CC_2D_LINES, CC_2D_LINE_LOOP,
-    CC_2D_TRIANGLES, CC_2D_TRIANGLE_FAN,
-)
-from ...addon_common.common.profiler import profiler
-from ...addon_common.common.maths import (
-    Point, Vec, Direction,
-    Point2D, Vec2D,
-    mid,
-)
+from ..rftool_base import RFTool_Base
+from ..rfbrushes.stroke_brush import create_stroke_brush
+from ..preferences import RF_Prefs
+
 from ...addon_common.common import gpustate
-from ...addon_common.common.fsm import FSM
-from ...addon_common.common.globals import Globals
+from ...addon_common.common import bmesh_ops as bmops
+from ...addon_common.common.blender_cursors import Cursors
+from ...addon_common.common.colors import Color4
+from ...addon_common.common.decorators import add_cache
+from ...addon_common.common.debug import debugger
+from ...addon_common.common.maths import Frame, Direction, Point, Normal
+from ...addon_common.common.resetter import Resetter
 from ...addon_common.common.utils import iter_pairs
-from ...addon_common.common.blender import tag_redraw_all
-from ...addon_common.common.boundvar import BoundInt
-from ...addon_common.common.drawing import DrawCallbacks
+from ...addon_common.common.useractions import Actions
 
-from ...config.options import options, themes, visualization
+from ..common.bmesh import get_bmesh_emesh, NearestBMVert
+from ..common.drawing import (
+    Drawing,
+    CC_2D_POINTS,
+    CC_2D_LINES,
+    CC_2D_TRIANGLES,
+)
+from ..common.icons import get_path_to_blender_icon
+from ..common.operator import (
+    execute_operator,
+    poll_retopoflow,
+    chain_rf_keymaps,
+    RFOperator,
+    RFOperator_Execute,
+    RFAssetShelf,
+    RFRegisterClass,
+    wrap_property,
+)
+from ..common.maths import (
+    direction_to_bvec4,
+    view_right_direction,
+    view_up_direction,
+    point_to_bvec4,
+    normal_to_bvec4,
+    vector_to_bvec4,
+    point_to_bvec3,
+    normal_to_bvec3,
+)
+from ..common.raycast import (
+    ray_from_mouse, ray_from_point,
+    direction_from_mouse, direction_from_point,
+    raycast_ray_valid_sources,
+    raycast_valid_sources,
+    nearest_point_normal_valid_sources,
+    size2D_to_size,
+)
 
-class Patches(RFTool):
-    name        = 'Patches'
-    description = 'Fill holes in your topology'
-    icon        = 'patches-icon.png'
-    help        = 'patches.md'
-    shortcut    = 'patches tool'
-    statusbar   = '{{action alt1}} Toggle vertex as a corner\t{{increase count}} Increase segments\t{{decrease count}} Decrease Segments\t{{fill}} Create patch'
-    ui_config   = 'patches_options.html'
+from ..rfpanels.mesh_cleanup_panel import draw_cleanup_panel
+from ..rfpanels.tweaking_panel import draw_tweaking_panel
+from ..rfpanels.general_panel import draw_general_panel
+from ..rfpanels.mirror_panel import draw_mirror_panel
+from ..rfpanels.help_panel import draw_help_panel
 
-    RFWidget_Default = RFWidget_Default_Factory.create()
-    RFWidget_Move    = RFWidget_Default_Factory.create(cursor='HAND')
-    RFWidget_Hidden  = RFWidget_Hidden_Factory.create()
+from .patches_logic import Patches_Logic, Patches_Template
 
-    @RFTool.on_init
-    def init(self):
-        self.rfwidgets = {
-            'default': self.RFWidget_Default(self),
-            'hover':   self.RFWidget_Move(self),
-            'hidden':  self.RFWidget_Hidden(self),
-        }
-        self.rfwidget = None
-        self.corners = {}
-        self.crosses = None
-        self._var_angle = BoundInt('''options['patches angle']''', min_value=0, max_value=180)
-        self._var_crosses = BoundInt('''self.var_crosses''', min_value=1, max_value=500)
+from ..rfoperators.topo_rotate import RFOperator_TopoRotate
 
-    @RFTool.on_reset
+
+
+ASSETS_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'assets'))
+
+
+RFBrush_Patches, RFOperator_PatchesBrush_Adjust = create_stroke_brush(
+    'patches_brush',
+    'Patches Brush',
+    radius=50,
+    smoothing=0.5,
+)
+
+
+class Patches_Orientations:
+    orientations = [
+        # (identifier, name, description, icon, number)  or  (identifier, name, description, number)
+        # must have number?
+        # None is a separator
+        ("RAYCAST", "Raycast", "Orient new patch based on normal under mouse", 1),
+        ("SCREEN",  "Screen",  "Orient new patch to be aligned with view",     2),
+        ("CUT",     "Cut",     "Use cuts to orient new patch",                 3),  # cylindrical patches
+    ]
+    orientation = 1
+
+    @staticmethod
+    def get_next_mode(mode):
+        modes = Patches_Orientations.orientations
+        idx = next((i for (i,m) in enumerate(modes) if m[0] == mode), None)
+        if idx is None: return modes[0][0]
+        return modes[(idx + 1) % len(modes)][0]
+
+    @staticmethod
+    def generate_operators():
+        print('GENERATING PATCHES SET INSERT MODE OPERATORS')
+        ops_insert = []
+        def gen_set_orientation_op(idname, label, value):
+            nonlocal ops_insert
+            mode_idname = f'patches_setorientation_{idname.lower()}'
+            rf_idname = f'retopoflow.{mode_idname}'
+            rf_label = label
+            class RFTool_OT_Patches_SetInsertMode:
+                bl_idname = rf_idname
+                bl_label = rf_label
+                bl_description = f'Set Patches Insert Mode to {label}'
+                def execute(self, context):
+                    Patches_Orientations.set_orientation(None, value)
+                    context.area.tag_redraw()
+                    return {'FINISHED'}
+            opname = f'RFTool_OT_Patches_SetInsertMode_{idname}'
+            op = type(opname, (RFTool_OT_Patches_SetInsertMode, RFRegisterClass, bpy.types.Operator), {})
+            ops_insert += [(rf_idname, rf_label)]
+            return op
+
+        gen_set_orientation_op('Raycast', 'Raycast', 1)
+        gen_set_orientation_op('Screen',  'Screen',  2)
+        gen_set_orientation_op('Cut',     'Cut',     3)
+
+    @staticmethod
+    def get_orientation(_): return Patches_Orientations.orientation
+    @staticmethod
+    def set_orientation(_, v): Patches_Orientations.orientation = v
+
+# TODO: DO NOT CALL THIS HERE!  SHOULD ONLY GET CALLED ONCE
+#       COULD POTENTIALLY CREATE MULTIPLE OPERATORS WITH SAME NAME
+Patches_Orientations.generate_operators()
+
+
+class Mode(Enum):
+    NO_ACTION = 0
+    GRAB = 1
+    ROTATE = 2
+    SCALE = 3
+
+
+class RFOperator_Patches_Insert(RFOperator):
+    bl_idname = 'retopoflow.patches'
+    bl_label = 'Patches'
+    bl_description = 'Fill in holes and add templated geometry'
+    bl_options = set()
+
+    loop_select_op = 'mesh.select_edge_loop_multi' if bpy.app.version >= (5, 1, 0) else 'mesh.loop_multi_select'
+
+    rf_keymaps = [
+        (bl_idname, {'type': 'I', 'value': 'PRESS'}, None),
+        # (bl_idname, {'type': 'LEFT_CTRL', 'value': 'PRESS'}, None),
+        # (bl_idname, {'type': 'RIGHT_CTRL', 'value': 'PRESS'}, None),
+
+        # below is needed to handle case when CTRL is pressed when mouse is initially outside area
+        # (bl_idname, {'type': 'MOUSEMOVE', 'value': 'ANY', 'ctrl': True}, {'km_context': 'insert', 'km_label': 'Insert Patch'}),
+
+        # (loop_select_op, {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK'}, {'km_context': 'init', 'km_label': 'Select Strip'}),
+    ]
+
+    rf_status = {
+        'ready': ('LMB: Insert', ),
+        'insert': ('RMB: Cancel', )
+    }
+
+    orientation: wrap_property(
+        Patches_Orientations, 'orientation', 'enum',
+        name='Orientation',
+        description='Orientation for Patches',
+        items=Patches_Orientations.orientations,
+        default="RAYCAST",
+    )
+
+    scale: bpy.props.FloatProperty(
+        name='Scale',
+        description='Amount to scale the patch',
+        min=1,
+        max=1000,
+        subtype='PIXEL',
+        default=50,
+    )
+
+    rotate: bpy.props.FloatProperty(
+        name='Rotate',
+        description='Angle to rotate the patch',
+        subtype='ANGLE',
+        default=0.0,
+    )
+
+    shift: bpy.props.IntProperty(
+        name='Shift Patch Topology',
+        description='Number of edges to shift the patch topology based on snapped-to geometry',
+        default=0,
+    )
+
+    mirror_x: bpy.props.BoolProperty(
+        name='Mirror X-Axis',
+        description='Mirror the patch topology along X-axis',
+        default=False,
+    )
+    mirror_y: bpy.props.BoolProperty(
+        name='Mirror Y-Axis',
+        description='Mirror the patch topology along Y-axis',
+        default=False,
+    )
+    mirror_z: bpy.props.BoolProperty(
+        name='Mirror Z-Axis',
+        description='Mirror the patch topology along Z-axis',
+        default=False,
+    )
+
+    snap_threshold: bpy.props.FloatProperty(
+        name='Snap Threshold',
+        description='Minimum distance threshold for snapping (relative to radius)',
+        default=0.5,
+        min=0.001,
+        max=1000.0,
+    )
+
+    def init(self, context, event):
+        self.actions = Actions.get_instance(context)
+
+        # self.km_context = 'ready'
+        RFTool_Patches.rf_brush.set_operator(self)
+        RFTool_Patches.rf_brush.reset_nearest(context)
+        # RFTool_PolyStrips.rf_overlay.pause_overlay()
+        self.logic = Patches_Logic(context)
+
+        self.bm, self.em = get_bmesh_emesh(context)
+        self.M = context.edit_object.matrix_world
+        self.Mi = self.M.inverted_safe()
+        self.Mit = self.Mi.transposed()
+        self.edit_scale = max(self.M.to_scale())
+
+        self.snappable = [
+            bmv for bmv in self.bm.verts if not bmv.hide and (bmv.is_boundary or bmv.is_wire)
+        ]
+
+        mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+        self.update_orientation(context, event, point_screen=mouse)
+
+        self.switch_to_no_action(context, event)
+        self.tickle(context)
+        context.area.tag_redraw()
+
+    def finish(self, context):
+        del self.logic
+        self.set_statusbar_override(None)
+        self.km_context = 'ready'
+        RFTool_Patches.rf_brush.set_operator(None)
+        RFTool_Patches.rf_brush.reset_nearest(context)
+        # RFTool_PolyStrips.rf_overlay.unpause_overlay()
+
     def reset(self):
-        self.defer_recomputing = False
+        RFTool_Patches.rf_brush.reset()
+        pass
 
-    @property
-    def var_crosses(self):
-        if self.crosses is None: return 1
-        return self.crosses - 1
-    @var_crosses.setter
-    def var_crosses(self, v):
-        nv = max(1, int(v)+1)
-        if self.crosses == nv: return
-        self.crosses = nv
-        self._recompute()
+    def update_orientation(self, context, event, *, point_screen=None):
+        # force update if we don't have any orientation data
+        update_hit = False
+        update_hit |= not hasattr(self, 'orientation_data')
+        update_hit |= point_screen is not None
 
-    def update_ui(self):
-        self._var_crosses.disabled = (self.crosses is None)
-
-    def filter_edge_selection(self, bme, no_verts_select=True, ratio=0.33):
-        if bme.select:
-            # edge is already selected
-            return True
-        bmv0, bmv1 = bme.verts
-        s0, s1 = bmv0.select, bmv1.select
-        if s0 and s1:
-            # both verts are selected, so return True
-            return True
-        if not s0 and not s1:
-            if no_verts_select:
-                # neither are selected, so return True by default
-                return True
-            else:
-                # return True if none are selected; otherwise return False
-                return self.rfcontext.none_selected()
-        # if mouse is at least a ratio of the distance toward unselected vert, return True
-        if s1: bmv0, bmv1 = bmv1, bmv0
-        p = self.actions.mouse
-        p0 = self.rfcontext.Point_to_Point2D(bmv0.co)
-        p1 = self.rfcontext.Point_to_Point2D(bmv1.co)
-        v01 = p1 - p0
-        l01 = v01.length
-        d01 = v01 / l01
-        dot = d01.dot(p - p0)
-        return dot / l01 > ratio
-
-    @RFTool.on_reset
-    @RFTool.on_target_change
-    def update(self):
-        if self.defer_recomputing: return
-        if RFTool.defer_recomputing: return
-        self.rfcontext.get_accel_visible()
-        self.crosses = None
-        self._recompute()
-        self.update_ui()
-
-    @FSM.on_state('main')
-    def main(self):
-        self.hovering_sel_edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['action dist'], selected_only=True)
-        self.hovering_sel_face,_ = self.rfcontext.accel_nearest2D_face(max_dist=options['action dist'], selected_only=True)
-
-        if self.hovering_sel_edge or self.hovering_sel_face:
-            self.set_widget('hover')
+        if not hasattr(self, 'orientation_data'):
+            dir_right_local = (self.Mi @ direction_to_bvec4(view_right_direction(context))).xyz
+            size = None
         else:
-            self.set_widget('default')
+            dir_right_local = self.orientation_data['dir right local']
+            size = self.orientation_data['size']
 
-        if self.handle_inactive_passthrough(): return
+        if update_hit:
+            hit = raycast_valid_sources(context, point_screen)
+            if hit is None: return
+            match self.orientation:
+                case 'RAYCAST':
+                    ps = []
+                    zs = []
+                    dist_count = 1
+                    dist_sum = hit['distance']
+                    for i in range(100):
+                        rad = 2.0 * pi * i / 100
+                        p = point_screen + Vector((cos(rad) * self.scale, sin(rad) * self.scale))
+                        nhit = raycast_valid_sources(context, p)
+                        if not nhit: continue
+                        sz = size2D_to_size(context, nhit['distance'])
+                        delta = nhit['distance'] - dist_sum / dist_count
+                        toss = 'TOSS' if delta < -self.scale * sz else ''
+                        rst = 'RESET' if delta > self.scale * sz else ''
+                        print(f'{nhit["distance"]:0.4f} {dist_sum/dist_count:0.4f} {delta:+0.4f} {self.scale*sz:0.4f} {toss or rst}')
+                        if delta < -self.scale * sz:
+                            continue
+                        if delta > self.scale * sz:
+                            ps = []
+                            zs = []
+                            dist_count = 0
+                            dist_sum = 0
+                        dist_count += 1
+                        dist_sum += nhit['distance']
+                        ps.append(nhit['co_world'])
+                        zs.append(nhit['no_world'])
+                    if not zs:
+                        p = hit['co_world']
+                        z = hit['no_world']
+                    else:
+                        p = sum(ps, Vector((0,0,0))) / len(ps)
+                        z = sum(zs, Vector((0,0,0))).normalized()
+                case 'SCREEN':
+                    p = hit['co_world']
+                    z = -direction_from_point(context, point_screen).xyz
+                case _:
+                    warning = f'WARNING: UNHANDLED ORIENTATION: {self.compute_orientation}'
+                    if not hasattr(self, warning):
+                        setattr(self, warning, True)
+                        print(warning)
+                    p = hit['co_world']
+                    z = Vector((0,0,1))
+            p_local = (self.Mi @ point_to_bvec4(p)).xyz
+            z_local = (self.Mi @ direction_to_bvec4(z)).xyz
+            if size is None:
+                size = size2D_to_size(context, hit['distance'])
+        else:
+            hit = self.orientation_data['hit']
+            p_local = self.orientation_data['hit']['co_local']
+            z_local = self.orientation_data['z local']
+            point_screen = location_3d_to_region_2d(context.region, context.region_data, hit['co_world'])
 
-        if self.hovering_sel_edge or self.hovering_sel_face:
-            if self.actions.pressed('action'):
-                self.move_done_pressed = None
-                self.move_done_released = 'action'
-                self.move_cancelled = 'cancel'
-                return 'move'
+        fo = p_local
+        fz = z_local.normalized()
+        fy = fz.cross(dir_right_local).normalized()
+        fx = fy.cross(fz).normalized()
+        frame = Frame(fo, fx, fy, fz)
+        frame.rotate_about_z(self.rotate)
 
-        if self.rfcontext.actions.pressed('action alt1'):
-            vert,_ = self.rfcontext.accel_nearest2D_vert(max_dist=10)
-            if not vert or not vert.select: return
-            if vert in self.shapes['corners']:
-                self.corners[vert] = False
-            else:
-                self.corners[vert] = not self.corners.get(vert, False)
-            self.update()
-            return
+        height = 0
+        for _ in range(100):
+            nhit = None
+            while not nhit:
+                while True:
+                    x = random.random() * 2 - 1
+                    y = random.random() * 2 - 1
+                    if x*x + y*y <= 1: break
+                pt = point_screen + Vector((x, y)) * self.scale
+                nhit = raycast_valid_sources(context, pt)
+            co = frame.w2l_point(nhit['co_local'])
+            height = max(height, -co.z) * self.scale * size
+        print(f'{height:0.4f}')
 
-        if self.rfcontext.actions.pressed('fill'):
-            self.fill_patch()
-            return
-
-        if self.rfcontext.actions.pressed('grab'):
-            self.move_done_pressed = 'confirm'
-            self.move_done_released = None
-            self.move_cancelled = 'cancel'
-            return 'move'
-
-        if self.rfcontext.actions.pressed('increase count'):
-            if self.crosses is not None:
-                self.crosses += 1
-                self._recompute()
-
-        if self.rfcontext.actions.pressed('decrease count'):
-            if self.crosses is not None and self.crosses > 2:
-                self.crosses -= 1
-                self._recompute()
-
-        if self.actions.pressed({'select path add'}):
-            return self.rfcontext.select_path(
-                {'edge'},
-                fn_filter_bmelem=self.filter_edge_selection,
-                kwargs_select={'supparts': False},
-            )
-
-        if self.actions.pressed({'select paint', 'select paint add'}, unpress=False):
-            sel_only = self.actions.pressed('select paint')
-            self.actions.unpress()
-            return self.rfcontext.setup_smart_selection_painting(
-                {'edge'},
-                use_select_tool=True,
-                selecting=not sel_only,
-                deselect_all=sel_only,
-                # fn_filter_bmelem=self.filter_edge_selection,
-                kwargs_select={'supparts': False},
-                kwargs_deselect={'subparts': False},
-            )
-
-        if self.actions.pressed({'select single', 'select single add'}, unpress=False):
-            sel_only = self.actions.pressed('select single')
-            hovering_edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['action dist'])
-            if not sel_only and not hovering_edge: return
-            self.rfcontext.undo_push('select')
-            if sel_only: self.rfcontext.deselect_all()
-            if not hovering_edge: return
-            if sel_only or hovering_edge.select == False:
-                self.rfcontext.select(hovering_edge, supparts=False, only=False)
-            else:
-                self.rfcontext.deselect(hovering_edge)
-            return
-
-        if self.rfcontext.actions.pressed({'select smart', 'select smart add'}, unpress=False):
-            sel_only = self.rfcontext.actions.pressed('select smart')
-            self.rfcontext.actions.unpress()
-
-            self.rfcontext.undo_push('select smart')
-            selectable_edges = [e for e in self.rfcontext.visible_edges() if len(e.link_faces) < 2]
-            edge,_ = self.rfcontext.nearest2D_edge(edges=selectable_edges, max_dist=options['action dist'])
-            if not edge: return
-            #self.rfcontext.select_inner_edge_loop(edge, supparts=False, only=sel_only)
-            self.rfcontext.select_edge_loop(edge, supparts=False, only=sel_only)
-
-    @FSM.on_state('move', 'enter')
-    def move_enter(self):
-        self.sel_verts = self.rfcontext.get_selected_verts()
-        self.vis_accel = self.rfcontext.get_accel_visible()
-        self.vis_verts = self.rfcontext.accel_vis_verts
-        Point_to_Point2D = self.rfcontext.Point_to_Point2D
-
-        self.bmverts = [(bmv, Point_to_Point2D(bmv.co)) for bmv in self.sel_verts]
-        self.vis_bmverts = [(bmv, Point_to_Point2D(bmv.co)) for bmv in self.vis_verts if bmv and bmv not in self.sel_verts]
-        self.mousedown = self.rfcontext.actions.mouse
-        self.defer_recomputing = True
-
-        self.rfcontext.undo_push('move grabbed')
-
-        self.rfcontext.set_accel_defer(True)
-
-        self._timer = self.actions.start_timer(120)
-
-        if options['hide cursor on tweak']: self.set_widget('hidden')
-
-    @FSM.on_state('move')
-    def move_main(self):
-        released = self.rfcontext.actions.released
-        if self.move_done_pressed and self.rfcontext.actions.pressed(self.move_done_pressed):
-            self.defer_recomputing = False
-            self.update()
-            return 'main'
-        if self.actions.released(self.move_done_released, ignoredrag=True):
-            self.defer_recomputing = False
-            self.update()
-            return 'main'
-        if self.move_cancelled and self.rfcontext.actions.pressed('cancel'):
-            self.defer_recomputing = False
-            self.actions.unuse(self.move_done_released, ignoremods=True, ignoremulti=True)
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-        if not self.actions.mousemove_stop: return
-        # if not self.rfcontext.actions.timer: return
-        # if self.actions.mouse_prev == self.actions.mouse: return
-        # # if not self.actions.mousemove: return
-
-        delta = Vec2D(self.actions.mouse - self.mousedown)
-        set2D_vert = self.rfcontext.set2D_vert
-        for bmv,xy in self.bmverts:
-            xy_updated = xy + delta
-            set2D_vert(bmv, xy_updated)
-            # # check if xy_updated is "close" to any visible verts (in image plane)
-            # # if so, snap xy_updated to vert position (in image plane)
-            # if options['polypen automerge']:
-            #     for bmv1,xy1 in self.vis_bmverts:
-            #         if (xy_updated - xy1).length < self.rfcontext.drawing.scale(10):
-            #             set2D_vert(bmv, xy1)
-            #             break
-            #     else:
-            #         set2D_vert(bmv, xy_updated)
-            # else:
-            #     set2D_vert(bmv, xy_updated)
-        self.rfcontext.update_verts_faces(v for v,_ in self.bmverts)
-
-        self.rfcontext.dirty()
-
-    @FSM.on_state('move', 'exit')
-    def move_exit(self):
-        self._timer.done()
-        self.rfcontext.set_accel_defer(False)
-
-    @RFTool.dirty_when_done
-    def fill_patch(self):
-        if not self.previz: return
-
-        new_vert = self.rfcontext.new_vert_point
-        new_face = self.rfcontext.new_face
-
-        self.rfcontext.undo_push('fill')
-        for previz in self.previz:
-            verts,faces = previz['verts'],previz['faces']
-            verts = [(new_vert(v) if type(v) is Point else v) for v in verts]
-            for face in faces: new_face([verts[iv] for iv in face])
-
-        self.update()
-
-
-
-    def draw_previz(self, previz, poly_alpha=0.2):
-        point_to_point2D = self.rfcontext.Point_to_Point2D
-        line_color = themes['new']
-        poly_color = [line_color[0], line_color[1], line_color[2], line_color[3] * poly_alpha]
-
-        verts = [point_to_point2D(v if type(v) is Point else (v.co if v.is_valid else None)) for v in previz['verts']]
-
-        with Globals.drawing.draw(CC_2D_LINES) as draw:
-            draw.color(line_color)
-            for i0,i1 in previz['edges']:
-                v0,v1 = verts[i0],verts[i1]
-                if v0 and v1:
-                    draw.vertex(v0)
-                    draw.vertex(v1)
-
-        with Globals.drawing.draw(CC_2D_TRIANGLES) as draw:
-            draw.color(poly_color)
-            for f in previz['faces']:
-                coords = [verts[i] for i in f]
-                if all(coords):
-                    co0 = coords[0]
-                    for i in range(1, len(coords)-1):
-                        draw.vertex(co0)
-                        draw.vertex(coords[i])
-                        draw.vertex(coords[i+1])
-
-    @DrawCallbacks.on_draw('post2d')
-    @FSM.onlyinstate('main')
-    def draw_postpixel(self):
-        point_to_point2D = self.rfcontext.Point_to_Point2D
-        self.rfcontext.drawing.set_font_size(12)
-
-        def get_pos(strips):
-            #xy = max((point_to_point2D(bmv.co) for strip in strips for bme in strip for bmv in bme.verts), key=lambda xy:xy.y+xy.x/2)
-            bmvs = [bmv for strip in strips for bme in strip for bmv in bme.verts]
-            vs = [point_to_point2D(bmv.co) for bmv in bmvs]
-            vs = [Vec2D(v) for v in vs if v]
-            if not vs: return None
-            xy = sum(vs, Vec2D((0,0))) / len(vs)
-            return xy+Vec2D((2,14))
-        def text_draw2D(s, strips):
-            if not strips: return
-            xy = get_pos(strips)
-            if not xy: return
-            self.rfcontext.drawing.text_draw2D(s, xy, color=(1,1,0,1), dropshadow=(0,0,0,0.5))
-
-        for rect_strips in self.shapes['rect']:
-            c0,c1,c2,c3 = map(len, rect_strips)
-            if c0==c2 and c1==c3:
-                s = 'rect: %dx%d' % (c0,c1)
-                text_draw2D(s, rect_strips)
-            else:
-                for strip in rect_strips:
-                    s = 'bad rect: %d' % len(strip)
-                    text_draw2D(s, [strip])
-
-        for I_strips in self.shapes['I']:
-            c = len(I_strips[0])
-            s = 'I: %d' % (c,)
-            text_draw2D(s, I_strips)
-        for L_strips in self.shapes['L']:
-            c0,c1 = map(len, L_strips)
-            s = 'L: %dx%d' % (c0,c1)
-            text_draw2D(s, L_strips)
-        for C_strips in self.shapes['C']:
-            c0,c1,c2 = map(len, C_strips)
-            if c0==c2:
-                s = 'C: %dx%d' % (c0,c1)
-                text_draw2D(s, C_strips)
-            else:
-                for strip in C_strips:
-                    s = 'bad C: %d' % len(strip)
-                    text_draw2D(s, [strip])
-
-        gpustate.blend('ALPHA')
-        CC_DRAW.stipple(pattern=[4,4])
-        CC_DRAW.point_size(4)
-        CC_DRAW.line_width(2)
-
-        for previz in self.previz: self.draw_previz(previz)
-
-        gpustate.blend('ALPHA')
-        CC_DRAW.stipple()
-        CC_DRAW.point_size(visualization['point size highlight'])
-        with Globals.drawing.draw(CC_2D_POINTS) as draw:
-            draw.color(visualization['point color highlight'])
-            for corner in self.shapes['corners']:
-                p = point_to_point2D(corner.co)
-                if p: draw.vertex(p)
-
-
-
-    def _clear_shapes(self):
-        self.shapes = {
-            'O':    [],     # special loop
-            'eye':  [],     # loops
-            'tri':  [],
-            'rect': [],
-            'ngon': [],
-            'C':    [],     # strings
-            'L':    [],
-            'I':    [],
-            'else': [],
-            'corners': [],
+        self.orientation_data = {
+            'hit': hit,
+            'frame': frame,
+            'mirror mult': Vector((
+                1 if not self.mirror_x else -1,
+                1 if not self.mirror_y else -1,
+                1 if not self.mirror_z else -1,
+            )),
+            'mirror offset': Vector((
+                0,
+                0,
+                0 if not self.mirror_z else Patches_Template.get_active_height()
+            )),
+            'z local': z_local,
+            'dir right local': dir_right_local,
+            'height': height,
+            'size':   size,
+            'radius local': self.scale * size / self.edit_scale,
+            'radius world': self.scale * size,
         }
-        self.previz = []
 
-    def _recompute(self):
-        min_angle = options['patches angle']
-        def nearest_sources_Point(p):
-            p,n,i,d = self.rfcontext.nearest_sources_Point(p)
-            return self.rfcontext.clamp_point_to_symmetry(p)
+        Patches_Template.update_active(self.xform, self.snap)
+        context.area.tag_redraw()
 
-        self._clear_shapes()
-        # remove old corners that are no longer valid or selected
-        self.corners = {v:corner for (v, corner) in self.corners.items() if v.is_valid and v.select}
+    def xform(self, p:Point, n:Normal) -> tuple[Point, Normal]:
+        if not self.orientation_data: return (p, n)
 
-        ##############################################
-        # find edges that could be part of a strip
-        edges = set(e for e in self.rfcontext.get_selected_edges() if len(e.link_faces) < 2)
+        frame  = self.orientation_data['frame']
+        mirror = self.orientation_data['mirror mult']
+        offset = self.orientation_data['mirror offset']
+        radius = self.orientation_data['radius local']
+        height = self.orientation_data['height']
+
+        o = Vector((0, 0, -height))
+        pt_local = frame.l2w_point(((p + o) * mirror + offset) * radius)
+
+        return (
+            point_to_bvec3 (self.M   @ point_to_bvec4 (frame.l2w_point((p * mirror + offset) * radius))),
+            normal_to_bvec3(self.Mit @ normal_to_bvec4(frame.l2w_normal(n * mirror))),
+        )
+
+    def snap(self, ptnos:list[tuple[Point, Normal]], inds:list[int]):
+        radius = self.orientation_data['radius world']
+        threshold = self.snap_threshold
+        snappable = set(self.snappable)
+        working = set(inds)
+        while working:
+            best_dist = threshold  # set minimum distance threshold
+            best_match = None
+            for i in working:
+                pt, no = ptnos[i]
+                pt_local = (self.Mi @ point_to_bvec4(pt)).xyz
+                bmv = min(snappable, key=lambda bmv: (bmv.co - pt_local).length)
+                npt = (self.M @ point_to_bvec4(bmv.co)).xyz
+                d = (pt - npt).length / radius
+                if d >= best_dist: continue  # not best or too far away
+                best_dist = d
+                best_match = (i, bmv, npt)
+            if not best_match: break
+            i, bmv, npt = best_match
+            pt, no = ptnos[i]
+            ptnos[i] = (npt, no)
+            working.remove(i)
+            snappable.remove(bmv)
+
+    def update(self, context, event) -> set[str]:
+        # print(event.type, event.value, self.mode, time.time())
+        self.actions.update(context, event)
+        self.mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+
+        match self.mode:
+            case Mode.NO_ACTION:
+                ret = self.update_no_action(context, event)
+            case Mode.GRAB:
+                ret = self.update_grab(context, event)
+            case Mode.ROTATE:
+                ret = self.update_rotate(context, event)
+            case Mode.SCALE:
+                ret = self.update_scale(context, event)
+            case _:
+                ret = {'PASS_THROUGH'}
+
+        if self.actions.is_navigating:
+            return {'PASS_THROUGH'}
+
+        return ret
+
+    def switch_to_no_action(self, context, event):
+        self.mode = Mode.NO_ACTION
+        Cursors.set('DEFAULT')
+
+    def update_no_action(self, context, event) -> set[str]:
+        if event.value == 'PRESS':
+            handled = True
+            match event.type:
+                case 'M':
+                    self.orientation = Patches_Orientations.get_next_mode(self.orientation)
+                case 'G' | 'LEFTMOUSE':
+                    self.switch_to_grab(context, event)
+                case 'R':
+                    self.switch_to_rotate(context, event)
+                case 'S':
+                    self.switch_to_scale(context, event)
+                case 'X':
+                    self.mirror_x = not self.mirror_x
+                    self.update_orientation(context, event)
+                case 'Y':
+                    self.mirror_y = not self.mirror_y
+                    self.update_orientation(context, event)
+                case 'Z':
+                    self.mirror_z = not self.mirror_z
+                    self.update_orientation(context, event)
+                case 'ESC':
+                    return {'CANCELLED'}
+                case _:
+                    handled = False
+            if handled:
+                context.area.tag_redraw()
+                self.tickle(context)
+                return {'RUNNING_MODAL'}
+
+        return {'RUNNING_MODAL'}
+
+    def switch_to_grab(self, context, event):
+        self.mode = Mode.GRAB
+        pos_screen = location_3d_to_region_2d(context.region, context.region_data, self.M @ self.orientation_data['frame'].o)
+        self.grab_data = {
+            'original': self.orientation_data,
+            'position': pos_screen,
+            'mouse': Vector((event.mouse_x, event.mouse_y)),
+        }
+        Cursors.set('HAND')
+
+    def update_grab(self, context, event) -> set[str]:
+        if event.type in {'LEFTMOUSE', 'ESC', 'RIGHTMOUSE'}:
+            if event.type in {'ESC', 'RIGHTMOUSE'}:
+                self.orientation_data = self.grab_data['original']
+            del self.grab_data
+            self.switch_to_no_action(context, event)
+            context.area.tag_redraw()
+            self.tickle(context)
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'MOUSEMOVE':
+            delta = Vector((event.mouse_x, event.mouse_y)) - self.grab_data['mouse']
+            pt = self.grab_data['position'] + delta
+            self.update_orientation(context, event, point_screen=pt)
+            context.area.tag_redraw()
+
+        return {'RUNNING_MODAL'}
+
+    def switch_to_rotate(self, context, event):
+        self.mode = Mode.ROTATE
+        pos_screen = location_3d_to_region_2d(context.region, context.region_data, self.M @ self.orientation_data['frame'].o)
+        self.rotate_data = {
+            'original': self.rotate,
+            'position': pos_screen,
+            'angle': atan2(event.mouse_region_y - pos_screen.y, event.mouse_region_x - pos_screen.x),
+            'mouse': Vector((event.mouse_x, event.mouse_y)),
+        }
+        Cursors.set('CROSSHAIR')
+
+    def update_rotate(self, context, event) -> set[str]:
+        if event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'ESC'}:
+            if event.type in {'RIGHTMOUSE', 'ESC'}:
+                self.rotate = self.rotate_data['original']
+                self.update_orientation(context, event)
+            del self.rotate_data
+            self.switch_to_no_action(context, event)
+            context.area.tag_redraw()
+            self.tickle(context)
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'MOUSEMOVE':
+            delta = Vector((event.mouse_region_x, event.mouse_region_y)) - self.rotate_data['position']
+            cur_ang = atan2(delta.y, delta.x)
+            self.rotate = self.rotate_data['original'] + self.rotate_data['angle'] - cur_ang
+            self.update_orientation(context, event)
+            context.area.tag_redraw()
+
+        return {'RUNNING_MODAL'}
+
+    def switch_to_scale(self, context, event):
+        self.mode = Mode.SCALE
+        pos_screen = location_3d_to_region_2d(context.region, context.region_data, self.M @ self.orientation_data['frame'].o)
+        self.scale_data = {
+            'original': self.scale,
+            'position': pos_screen,
+            'dist': (self.mouse - pos_screen).length,
+            'mouse': Vector((event.mouse_x, event.mouse_y)),
+        }
+        Cursors.set('CROSSHAIR')
+
+    def update_scale(self, context, event) -> set[str]:
+        if event.type in {'LEFTMOUSE', 'RIGHTMOUSE', 'ESC'}:
+            if event.type in {'RIGHTMOUSE', 'ESC'}:
+                self.scale = self.scale_data['original']
+                self.update_orientation(context, event)
+            del self.scale_data
+            self.switch_to_no_action(context, event)
+            context.area.tag_redraw()
+            self.tickle(context)
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'MOUSEMOVE':
+            delta = (self.mouse - self.scale_data['position']).length
+            self.scale = self.scale_data['original'] + delta - self.scale_data['dist']
+            self.update_orientation(context, event)
+            context.area.tag_redraw()
+
+        return {'RUNNING_MODAL'}
+
+    def draw_postview(self, context):
+        if not self.orientation_data: return
+
+        viewport_size = (context.region.width, context.region.height)
+        p = (self.M @ point_to_bvec4(self.orientation_data['frame'].o)).xyz
+        z = (self.M @ direction_to_bvec4(self.orientation_data['frame'].z)).xyz.normalized()
+
+        # M = context.edit_object.matrix_world
+        # edit_scale = max(M.to_scale())
+        height     = Patches_Template.get_active_height() * self.orientation_data['radius world']
+        max_radius = Patches_Template.get_active_radius() * self.orientation_data['radius world']
+
+        gpustate.blend('ALPHA')
+        gpustate.depth_mask(False)
+
+        ###############################
+        # draw "brush"
+        # draw below
+        gpustate.depth_test('GREATER')
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,0.25)),
+            max_radius,
+            thickness=1.0,
+            viewport_size=viewport_size,
+        )
+        # draw above
+        gpustate.depth_test('LESS_EQUAL')
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,0.5)),
+            max_radius,
+            thickness=2.0,
+            viewport_size=viewport_size,
+        )
+        # draw top of brush if it has a height
+        if not Patches_Template.is_active_flat():
+            Drawing.draw_circle_3d(
+                p + z * height,
+                z,
+                Color4((1,1,0,0.25)),
+                max_radius,
+                thickness=1.0,
+                viewport_size=viewport_size,
+            )
 
 
-        ###################
-        # find strips
-        remaining_edges = set(edges)
-        strips = []
-        neighbors = { e:[] for e in edges }
-        while remaining_edges:
-            strip = set()
-            working = { next(iter(remaining_edges)) }
-            while working:
-                edge = working.pop()
-                strip.add(edge)
-                remaining_edges.remove(edge)
-                v0,v1 = edge.verts
-                for e in chain(v0.link_edges, v1.link_edges):
-                    if e not in remaining_edges: continue
-                    bmv1 = edge.shared_vert(e)
-                    if self.corners.get(bmv1, False): continue
-                    bmv0 = edge.other_vert(bmv1)
-                    bmv2 = e.other_vert(bmv1)
-                    d10 = Direction(bmv0.co-bmv1.co)
-                    d12 = Direction(bmv2.co-bmv1.co)
-                    angle = math.degrees(math.acos(mid(-1,1,d10.dot(d12))))
-                    if self.corners.get(bmv1, True) and angle < min_angle: continue
-                    neighbors[edge].append(e)
-                    neighbors[e].append(edge)
-                    working.add(e)
-            strips += [strip]
 
 
-        ##############################################
-        # order strips to find corners and O-shapes
-        nstrips = []
-        corners = dict()
-        for edges in strips:
-            if len(edges) == 1:
-                # single edge in strip
-                edge = next(iter(edges))
-                strip = [edge]
-                v0,v1 = edge.verts
-                nstrips.append(strip)
-                corners[v0] = corners.get(v0, []) + [strip]
-                corners[v1] = corners.get(v1, []) + [strip]
-                continue
-            end_edges = [edge for edge in edges if len(neighbors[edge])==1]
-            if not end_edges:
-                # could not find corners: O-shaped!
-                strip = [next(iter(edges))]
-                strip.append(next(iter(neighbors[strip[0]])))
-                remaining_edges = set(edges) - set(strip)
-                isbad = False
-                while remaining_edges:
-                    next_edges = [edge for edge in neighbors[strip[-1]] if edge in remaining_edges]
-                    if len(next_edges) != 1:
-                        # unexpected number of edges found!
-                        isbad = True
-                        break
-                    strip.append(next_edges[0])
-                    remaining_edges.remove(next_edges[0])
-                if isbad: continue
-                self.shapes['O'].append(strip)
-                continue
-            strip = [end_edges[0]]
-            remaining_edges = set(edges) - set(strip)
-            isbad = False
-            while remaining_edges:
-                next_edges = [edge for edge in neighbors[strip[-1]] if edge in remaining_edges]
-                if len(next_edges) != 1:
-                    # unexpected number of edges found
-                    # see GitHub issue #481 (https://github.com/CGCookie/retopoflow/issues/481)
-                    isbad = True
-                    break
-                strip.append(next_edges[0])
-                remaining_edges.remove(next_edges[0])
-            if isbad: continue
-            v0 = strip[0].other_vert(strip[0].shared_vert(strip[1]))
-            v1 = strip[-1].other_vert(strip[-1].shared_vert(strip[-2]))
-            corners[v0] = corners.get(v0, []) + [strip]
-            corners[v1] = corners.get(v1, []) + [strip]
-            nstrips.append(strip)
-        strips = nstrips
+    def draw_postpixel(self, context):
+        if not self.orientation_data: return
+
+        ####################################
+        # draw patch
+        props = RF_Prefs.get_prefs(context)
+        highlight = props.highlight_color
+        Patches_Template.draw_active(context, highlight)
+
+        ####################################
+        # draw mode (rotate / scale)
+        if self.mode == Mode.ROTATE or self.mode == Mode.SCALE:
+            pos = location_3d_to_region_2d(context.region, context.region_data, self.M @ self.orientation_data['frame'].o)
+            with Drawing.draw(context, CC_2D_LINES) as draw:
+                draw.color(Color4((1,1,1,1)))
+                draw.line_width(1)
+                draw.stipple(pattern=[5,5], offset=0, color=Color4((1,1,1,0)))
+                draw.vertex(pos).vertex(self.mouse)
+
+    def process_stroke(self, context, radius2D, snap_distance, stroke2D, stroke3D, is_cycle, snapped_geo, snapped_mirror):
+        print('PROCESS!')
 
 
-        ##################################################################
-        # find all strings (I,L,C,else) and loops (cat,tri,rect,ngon)
-        # note: all corner verts with one strip are *not* in a loop
+@add_cache('active', {'asset identifier': None, 'library identifier': None, 'library type': None})
+@execute_operator('patches_activate_template', 'Patches: Activate Template from Asset Shelf', pass_self=True, asset_shelf=True)
+def activate_template(self, context):
+    Patches_Template.activate(
+        context,
+        self.relative_asset_identifier,
+        self.asset_library_identifier,
+        self.asset_library_type,
+    )
 
-        # ignore corners with 3+ strips
-        ignore_corners = {c for c in corners if len(corners[c]) > 2}
+'''
+class RFAssetShelf_Patches(RFAssetShelf):
+    bl_idname = 'VIEW3D_AST_Retopoflow_Patches' #'retopoflow.patches'
+    bl_category = 'Patches Templates'
 
-        def align_strips(strips):
-            ''' make sure that the edges at the end of adjacent strips share a vertex '''
-            if len(strips) == 1: return strips
-            strip0,strip1 = strips[:2]
-            if strip0[0].share_vert(strip1[0]) or strip0[0].share_vert(strip1[-1]): strip0.reverse()
-            assert strip0[-1].share_vert(strip1[0]) or strip0[-1].share_vert(strip1[-1])
-            for strip0,strip1 in zip(strips[:-1],strips[1:]):
-                if strip1[-1].share_vert(strip0[-1]): strip1.reverse()
-                assert strip1[0].share_vert(strip0[-1])
-            return strips
+    bl_activate_operator = 'retopoflow.patches_activate_template'
+    # bl_drag_operator = "retopoflow.patches_drag_template"
 
-        remaining_corners = set(corners.keys())
-        string_corners = set()
-        loop_corners = set()
-        strings_strips = list()
-        loops_strips = list(self.shapes['O'])
+    bl_default_preview_size = 128   # show assets fairly large by default
+    filter_object = True            # Filter to only show object assets (asset_poll filters further)
+    show_names = True               # TODO: does not work???
 
-        # find strips
-        while remaining_corners:
-            c = next((c for c in remaining_corners if len(corners[c]) == 1), None)
-            if not c: break
-            remaining_corners.remove(c)
-            string_corners.add(c)
-            string_strips = [corners[c][0]]
-            ignore = c in ignore_corners
-            while True:
-                s = string_strips[-1]
-                c = next((c for c in remaining_corners if s in corners[c]), None)
-                if not c: break
-                ignore |= c in ignore_corners
-                remaining_corners.remove(c)
-                string_corners.add(c)
-                if len(corners[c]) != 2: break
-                ns = next(ns for ns in corners[c] if ns != s)
-                string_strips.append(ns)
-            string_strips = align_strips(string_strips)
-            if ignore: continue
-            strings_strips.append(string_strips)
-            if len(string_strips) == 1:
-                self.shapes['I'].append(string_strips)
-            elif len(string_strips) == 2:
-                self.shapes['L'].append(string_strips)
-            elif len(string_strips) == 3:
-                self.shapes['C'].append(string_strips)
+    @classmethod
+    def poll(cls, context):
+        # active asset is lost when asset shelf is hidden!
+        # also, the 3D View jumps if region overlap is False
+        # return not RFOperator_Patches_Insert.is_active()
+        return True
+
+    @classmethod
+    def asset_poll(cls, asset):
+        return asset.metadata.description.startswith('Retopoflow Patches Template')
+
+    @classmethod
+    def can_start(cls, context):
+        return RFAssetShelf.RFCore.selected_RFTool_idname == RFTool_Patches.bl_idname
+
+
+
+class RFTool_Patches(RFTool_Base):
+    bl_idname = "retopoflow.patches"
+    bl_label = "Patches"
+    bl_description = "Retopologize holes!"
+    bl_icon = get_path_to_blender_icon('patches')
+    bl_widget = None
+    bl_operator = 'retopoflow.patches'
+
+    bl_keymap = chain_rf_keymaps(
+        RFOperator_Patches_Insert,
+        RFOperator_TopoRotate,
+        # RFOperator_PatchesBrush_Adjust,
+    )
+
+    rf_brush = RFBrush_Patches()
+
+    def draw_settings(context, layout, tool):
+        props_patches = tool.operator_properties(RFOperator_Patches_Insert.bl_idname)
+        RFTool_Patches.props = props_patches
+
+        if context.region.type == 'TOOL_HEADER':
+            layout.label(text="Insert:")
+            row = layout.row(align=True)
+            row.prop(props_patches, 'orientation', text='')
+            if props_patches.orientation in {'RAYCAST', 'SCREEN'}:
+                row.prop(props_patches, 'scale', text='')
+
+        else:
+            header, panel = layout.panel(idname='patches_insert_panel', default_closed=False)
+            header.label(text="Insert")
+            if panel:
+                panel.prop(props_patches, 'orientation', text='Method')
+                if props_patches.orientation in {'RAYCAST', 'SCREEN'}:
+                    panel.prop(props_patches, 'scale', text='Radius')
+            draw_cleanup_panel(context, layout)
+            draw_tweaking_panel(context, layout)
+            draw_mirror_panel(context, layout)
+            draw_general_panel(context, layout)
+            draw_help_panel(context, layout)
+
+    @classmethod
+    def activate(cls, context):
+        cls.resetter = Resetter('Patches')
+        space_data = context.space_data
+        asset_libs = context.preferences.filepaths.asset_libraries
+        def delayed_settings(attempts=3):
+            nonlocal cls, space_data, asset_libs
+            if 'Retopoflow Patches Templates' not in asset_libs:
+                bpy.types.AssetLibraryCollection.new(
+                    name="Retopoflow Patches Templates",
+                    directory=ASSETS_PATH,
+                )
+                # asset_libs['Retopoflow Assets'].import_method = 'LINK'
+            if not hasattr(space_data, 'show_region_asset_shelf'):
+                # this can happen if context is not quite right, so find space that we can
+                # ex: after saving
+                return
+            try:
+                cls.resetter['space_data.show_region_asset_shelf'] = True
+            except:
+                if attempts > 0:
+                    bpy.app.timers.register(lambda:delayed_settings(attempts-1), first_interval=0.25)
+        bpy.app.timers.register(delayed_settings, first_interval=0.25)
+        Patches_Template.activate(context, None, None, None)  # asset shelf will have nothing selected initially
+        #return super().activate(context)
+
+    @classmethod
+    def deactivate(cls, context):
+        cls.resetter.reset()
+'''
+'''
+@execute_operator('switch_to_patches', 'RetopoFlow: Switch to Patches', fn_poll=poll_retopoflow)
+def switch_rftool(context):
+    RFTool_Patches.activate_tool(context)
+'''
+
+################################################################################################################################
+################################################################################################################################
+#
+#
+# the classes below will be removed or refactored
+#
+#
+################################################################################################################################
+################################################################################################################################
+
+
+class RFOperator_Patches_Insert_Properties:
+    pass
+
+
+
+class RFOperator_Patches_Insert_Old(RFOperator_Patches_Insert_Properties, RFOperator_Execute):
+    bl_idname = 'retopoflow.patches_insert'
+    bl_label = 'Insert Patch'
+    bl_description = 'Insert Patch'
+    bl_options = { 'REGISTER', 'UNDO', 'INTERNAL' }
+
+    logic : Patches_Logic | None = None
+
+    @staticmethod
+    def patches_insert(context, radius2D, point3D):
+        RFOperator_Patches_Insert_Old.logic = Patches_Logic(context, radius2D, point3D)
+        RFOperator_Patches_Insert_Old.patches_reinsert(context)
+
+    @staticmethod
+    def patches_reinsert(context):
+        logic = RFOperator_Patches_Insert_Old.logic
+        if not logic or logic.error: return
+        bpy.ops.retopoflow.patches_insert(
+            'INVOKE_DEFAULT', True,
+            rotate=logic.rotate,
+            mirror=logic.mirror,
+        )
+
+    def execute(self, context):
+        logic = RFOperator_Patches_Insert_Old.logic
+        if not logic: return {'CANCELLED'}
+        try:
+            logic.rotate = self.rotate
+            logic.mirror = self.mirror
+            logic.create(context)
+            self.rotate = logic.rotate
+            self.mirror = self.mirror
+        except Exception as e:
+            print(f'{type(self).__name__}.execute: Caught Exception {e}')
+            debugger.print_exception()
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class RFOperator_Patches_Drag_template(RFOperator):
+    bl_idname = 'retopoflow.patches_drag_template'
+    bl_label = 'Patches: Drag in template'
+    bl_description = 'Add template'
+    bl_options = set()
+
+    rf_status = {
+        'ready': ('LMB: Insert', ),
+        'insert': ('RMB: Cancel', )
+    }
+
+    asset_library_type: bpy.props.EnumProperty(
+        name="Asset Library Type",
+        description="Asset Library Type",
+        items=[
+            ("ALL", "All", "All", "", 2),
+            ("LOCAL", "Local", "Local", "", 1),
+            ("ESSENTIALS", "Essentials", "Essentials", "", 3),
+            ("CUSTOM", "Custom", "Custom", "", 100),
+        ],
+        # options={'HIDDEN'}
+    )
+    asset_library_identifier: bpy.props.StringProperty() # = 'CUSTOM'
+    relative_asset_identifier: bpy.props.StringProperty()
+
+    ORIENTATIONS = [
+        'screen',
+        'normal',
+        'perpendicular_y_positive',
+        'perpendicular_y_negative',
+        'perpendicular_x_positive',
+        'perpendicular_x_negative',
+    ]
+
+    def init(self, context, event):
+        print(f"Dragging asset: {self.relative_asset_identifier}")
+        print(f"From library: {self.asset_library_identifier} ({self.asset_library_type})")
+        if self.asset_library_type == 'LOCAL':
+            obj_name = self.relative_asset_identifier.split('/')[1]
+            mesh = bpy.data.objects[obj_name].data
+            # TODO: rescale mesh
+            self.vc, self.ec, self.fc = len(mesh.vertices), len(mesh.edges), len(mesh.polygons)
+            self.vps = [ Vector(v.co) for v in mesh.vertices ]
+            self.vns = [ Vector(v.normal) for v in mesh.vertices ]
+            self.vcs = [ 1.0 for _ in mesh.vertices ]
+            self.es = [ tuple(e.vertices) for e in mesh.edges ]
+            self.fs = [ tuple(f.vertices) for f in mesh.polygons ]
+        else:
+            fn = os.path.split(self.relative_asset_identifier)[1]
+            path = os.path.join(ASSETS_PATH, f'{fn}.template')
+            print(f'PATH: {path}')
+
+            with open(path, 'rt') as f:
+                self.vc, self.ec, self.fc = map(int, f.readline().split(' '))
+                # px,py,pz, nx,ny,nz, outside (crease)
+                verts = [list(map(float, f.readline().split(' '))) for _ in range(self.vc)]
+                self.vps = [ Vector(v[0:3]) for v in verts ]
+                self.vns = [ Vector(v[3:6]) for v in verts ]
+                self.vcs = [ v[6] > 0.001   for v in verts ]
+                self.es = [
+                    tuple(int(v) for v in f.readline().split(' '))
+                    for _ in range(self.ec)
+                ]
+                self.fs = [
+                    tuple(int(v) for v in f.readline().split(' '))
+                    for _ in range(self.fc)
+                ]
+
+        self.setup_springs()
+
+        self.mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+        self.mouse_hit = None
+        self.scale = 0.1
+        self.rotate = 0.0
+        self.time = time.time()
+        self.orientation = self.ORIENTATIONS[0]
+
+        context.space_data.show_region_asset_shelf = False
+
+    def setup_springs(self):
+        self.ves = { v:{} for v in range(self.vc) }
+
+        # springs for each non-face edge
+        for (e0, e1) in self.es:
+            v0, v1 = self.vps[e0], self.vps[e1]
+            d = (v1 - v0).length
+            self.ves[e0][e1] = d
+            self.ves[e1][e0] = d
+
+        # springs for each face
+        for f in self.fs:
+            for e0 in f:
+                for e1 in f:
+                    if e0 <= e1: continue
+                    v0, v1 = self.vps[e0], self.vps[e1]
+                    d = (v1 - v0).length
+                    self.ves[e0][e1] = d
+                    self.ves[e1][e0] = d
+            for (e0, e1) in zip(f, chain(f[2:], f[:2])):
+                v0, v1 = self.vps[e0], self.vps[e1]
+                d = (v1 - v0).length
+                self.ves[e0][e1] = d
+                self.ves[e1][e0] = d
+
+        # normalize resting lengths based on local neighborhood
+        for v in self.ves:
+            if not self.ves[v]: continue
+            avg = sum(self.ves[v].values()) / len(self.ves[v])
+            self.ves[v] = { ov: d / avg for (ov, d) in self.ves[v].items() }
+
+    def compute_orientation(self, context, *, world=True):
+        if not self.mouse_hit: return None
+        if not self.mouse_ray or not self.mouse_ray[1]: return None
+        match self.orientation:
+            case 'screen':
+                z = -self.mouse_ray[1].xyz
+            case 'normal':
+                z = self.mouse_hit['no_world']
+            case 'perpendicular_y_positive':
+                up = view_up_direction(context)
+                back = self.mouse_hit['no_world']
+                z = up.cross(back).normalized()
+            case 'perpendicular_y_negative':
+                up = view_up_direction(context)
+                back = self.mouse_hit['no_world']
+                z = back.cross(up).normalized()
+            case 'perpendicular_x_positive':
+                right = view_right_direction(context)
+                back = self.mouse_hit['no_world']
+                z = right.cross(back).normalized()
+            case 'perpendicular_x_negative':
+                right = view_right_direction(context)
+                back = self.mouse_hit['no_world']
+                z = back.cross(right).normalized()
+            case _:
+                assert False, f'Unhandled orientation: {self.orientation}'
+        if not world:
+            Mi = context.edit_object.matrix_world.inverted_safe()
+            return (Mi @ direction_to_bvec4(z)).xyz
+        return z
+
+    def compute_points(self, context):
+        if not self.mouse_hit: return [ [None, None] for v in self.vps ]
+
+        M = context.edit_object.matrix_world
+        Mi = M.inverted_safe()
+        Mit = Mi.transposed()
+        Mt = M.transposed()
+
+        fo = self.mouse_hit['co_local']
+        fz = self.compute_orientation(context)
+        fz = (M @ direction_to_bvec4(fz)).xyz
+
+        fx = view_up_direction(context).cross(fz).normalized()
+        fy = fz.cross(fx).normalized()
+        f = Frame(fo, fx, fy, fz)
+        f.rotate_about_z(self.rotate)
+
+        def xform(f, p, n, c):
+            # transform v
+            p = M @ f.l2w_point(p * self.scale)
+            n = Mit @ f.l2w_normal(n)
+            return [p,n]
+
+            # raycast to surface
+            if not c:
+                pt, no = p, n
             else:
-                self.shapes['else'].append(string_strips)
-
-        # find loops
-        while remaining_corners:
-            c = next(iter(remaining_corners))
-            remaining_corners.remove(c)
-            loop_corners.add(c)
-            loop_strips = [corners[c][0]]
-            ignore = c in ignore_corners
-            while True:
-                s = loop_strips[-1]
-                c = next((c for c in remaining_corners if s in corners[c]), None)
-                if not c: break
-                ignore |= c in ignore_corners
-                remaining_corners.remove(c)
-                loop_corners.add(c)
-                ns = next((ns for ns in corners[c] if ns != s), None)
-                if not ns: break
-                loop_strips.append(ns)
-            loop_strips = align_strips(loop_strips)
-            if ignore: continue
-            # make sure loop is actually closed
-            s0,s1 = loop_strips[0],loop_strips[-1]
-            shared_verts = sum(1 if e0.share_vert(e1) else 0 for e0 in s0 for e1 in s1)
-            if len(loop_strips) == 2 and shared_verts != 2: continue
-            if len(loop_strips) > 2 and shared_verts != 1: continue
-            loops_strips.append(loop_strips)
-            if len(loop_strips) == 2:
-                self.shapes['eye'].append(loop_strips)
-            elif len(loop_strips) == 3:
-                self.shapes['tri'].append(loop_strips)
-            elif len(loop_strips) == 4:
-                self.shapes['rect'].append(loop_strips)
-            else:
-                self.shapes['ngon'].append(loop_strips)
-
-        self.shapes['corners'] = (string_corners | loop_corners)
-
-        ###################
-        # generate previz
-
-        def get_verts(strip, rev=False):
-            if len(strip) == 1: return list(strip[0].verts)
-            bmvs = [strip[0].nonshared_vert(strip[1])]
-            bmvs += [e0.shared_vert(e1) for e0,e1 in zip(strip[:-1], strip[1:])]
-            bmvs += [strip[-1].nonshared_vert(strip[-2])]
-            if rev: bmvs.reverse()
-            return bmvs
-
-        # rect
-        for shape in self.shapes['rect']:
-            s0,s1,s2,s3 = shape
-            if len(s0) != len(s2) or len(s1) != len(s3): continue   # invalid rect
-            sv0,sv1,sv2,sv3 = get_verts(s0),get_verts(s1),get_verts(s2,True),get_verts(s3,True)
-            l0,l1 = len(sv0),len(sv1)
-
-            # make sure each strip is in the correct order
-            if sv0[-1] not in sv1: sv0.reverse()
-            if sv1[-1] not in sv2: sv1.reverse()
-            if sv2[-1] not in sv1: sv2.reverse()
-            if sv3[-1] not in sv2: sv3.reverse()
-
-            verts,edges,faces = [],[],[]
-            for i in range(l0):
-                l,r = sv0[i],sv2[i]
-                for j in range(l1):
-                    t,b = sv1[j],sv3[j]
-                    if   i == 0:    verts += [b]
-                    elif i == l0-1: verts += [t]
-                    elif j == 0:    verts += [l]
-                    elif j == l1-1: verts += [r]
+                pt, no = None, None
+                p2d = location_3d_to_region_2d(context.region, context.region_data, p)
+                if p2d:
+                    hit = raycast_valid_sources(context, p2d)
+                    if hit:
+                        pt, no = hit['co_local'], hit['no_local']
                     else:
-                        pi,pj = i / (l0-1), j / (l1-1)
-                        lr = Vec(l.co)*(1-pj) + Vec(r.co)*pj
-                        tb = Vec(b.co)*(1-pi) + Vec(t.co)*pi
-                        verts += [nearest_sources_Point((lr+tb)/2.0)]
-            edges += [(i*l1+(j+0), i*l1+(j+1)) for i in range(1,l0-1) for j in range(l1-1)]
-            edges += [((i+0)*l1+j, (i+1)*l1+j) for j in range(1,l1-1) for i in range(l0-1)]
-            faces += [( (i+0)*l1+(j+0), (i+1)*l1+(j+0), (i+1)*l1+(j+1), (i+0)*l1+(j+1) ) for i in range(l0-1) for j in range(l1-1)]
+                        pt, no = None, None
+                if not pt or not no:
+                    pt, no = nearest_point_normal_valid_sources(context, p)
 
-            self.previz += [{ 'type': 'rect', 'data': shape, 'verts': verts, 'edges': edges, 'faces': faces }]
+            return [point_to_bvec4(pt), normal_to_bvec4(no)]
 
-        for shape in self.shapes['L']:
-            s0,s1 = shape
-            sv0,sv1 = get_verts(s0),get_verts(s1)
-            l0,l1 = len(sv0),len(sv1)
-
-            # make sure each strip is in the correct order
-            if sv0[-1] not in sv1: sv0.reverse()
-            if sv1[0] not in sv0: sv1.reverse()
-
-            symmetry0 = self.rfcontext.get_point_symmetry(sv0[0].co)
-            symmetry1 = self.rfcontext.get_point_symmetry(sv1[-1].co)
-            if symmetry0 and symmetry1:
-                # both are at symmetry... artist is trying to fill a triangle
-                # we cannot do that, yet, so bail!
-                continue
-
-            off0,off1 = sv0[-1].co-sv0[0].co, sv1[-1].co-sv1[0].co
-
-            verts,edges,faces = [],[],[]
-            for i in range(l0):
-                for j in range(l1):
-                    if   i == l0-1: verts += [sv1[j]]
-                    elif j == 0:    verts += [sv0[i]]
-                    else:
-                        l,r = sv0[i].co,sv0[i].co+off1
-                        t,b = sv1[j].co,sv1[j].co-off0
-                        pi,pj = i / (l0-1), j / (l1-1)
-                        lr = Vec(l)*(1-pj) + Vec(r)*pj
-                        tb = Vec(b)*(1-pi) + Vec(t)*pi
-                        point = nearest_sources_Point((lr+tb)/2.0)
-                        if i == 0: point = self.rfcontext.snap_to_symmetry(point, symmetry0)
-                        if j == l1-1: point = self.rfcontext.snap_to_symmetry(point, symmetry1)
-                        verts += [point]
-            edges += [(i*l1+(j+0), i*l1+(j+1)) for i in range(l0-1) for j in range(l1-1)]
-            edges += [((i+0)*l1+j, (i+1)*l1+j) for j in range(1,l1) for i in range(l0-1)]
-            faces += [( (i+0)*l1+(j+0), (i+1)*l1+(j+0), (i+1)*l1+(j+1), (i+0)*l1+(j+1) ) for i in range(l0-1) for j in range(l1-1)]
-
-            self.previz += [{ 'type': 'L', 'data': shape, 'verts': verts, 'edges': edges, 'faces': faces }]
-
-        for shape in self.shapes['C']:
-            s0,s1,s2 = shape
-            if len(s0) != len(s2): continue     # invalid C-shape
-            sv0,sv1,sv2 = get_verts(s0),get_verts(s1),get_verts(s2,True)
-            l0,l1 = len(sv0),len(sv1)
-
-            # make sure each strip is in the correct order
-            if sv0[-1] not in sv1: sv0.reverse()
-            if sv1[-1] not in sv2: sv1.reverse()
-            if sv2[-1] not in sv1: sv2.reverse()
-
-            symmetry0 = self.rfcontext.get_point_symmetry(sv0[0].co)
-            symmetry2 = self.rfcontext.get_point_symmetry(sv2[0].co)
-            use_symmetry = (symmetry0 == symmetry2)
-            #print([v.co for v in sv0])
-            #print([v.co for v in sv2])
-            #print(symmetry0, symmetry2, use_symmetry)
-
-            off0,off2 = sv0[0].co-sv0[-1].co, sv2[0].co-sv2[-1].co
-
-            verts,edges,faces = [],[],[]
-            for i in range(l0):
-                for j in range(l1):
-                    if   i == l0-1: verts += [sv1[j]]
-                    elif j == 0:    verts += [sv0[i]]
-                    elif j == l1-1: verts += [sv2[i]]
-                    else:
-                        pi,pj = i / (l0-1), j / (l1-1)
-                        off = off0*(1-pj)+off2*pj
-                        l,r = sv0[i].co,sv2[i].co
-                        t,b = sv1[j].co,sv1[j].co+off
-                        lr = Vec(l)*(1-pj) + Vec(r)*pj
-                        tb = Vec(b)*(1-pi) + Vec(t)*pi
-                        point = nearest_sources_Point((lr+tb)/2.0)
-                        if use_symmetry and i == 0: point = self.rfcontext.snap_to_symmetry(point, symmetry0)
-                        verts += [point]
-            edges += [(i*l1+(j+0), i*l1+(j+1)) for i in range(l0-1) for j in range(l1-1)]
-            edges += [((i+0)*l1+j, (i+1)*l1+j) for j in range(1,l1-1) for i in range(l0-1)]
-            faces += [( (i+0)*l1+(j+0), (i+1)*l1+(j+0), (i+1)*l1+(j+1), (i+0)*l1+(j+1) ) for i in range(l0-1) for j in range(l1-1)]
-
-            self.previz += [{ 'type': 'C', 'data': shape, 'verts': verts, 'edges': edges, 'faces': faces }]
-
-        # TODO: check sides to make sure that we aren't creating geometry
-        #       on a side that already has geometry!
-        for i0,shape0 in enumerate(self.shapes['I']):
-            sv0 = get_verts(shape0[0])
-            dir0 = Direction(sv0[0].co-sv0[-1].co)
-            best_sv1,best_dist = None,0
-            for i1,shape1 in enumerate(self.shapes['I']):
-                if i1 <= i0: continue
-                sv1 = get_verts(shape1[0])
-                dir1 = Direction(sv1[0].co-sv1[-1].co)
-                if len(sv0) != len(sv1): continue
-                if dir0.dot(dir1) < 0:
-                    sv1 = list(reversed(sv1))
-                    dir1.reverse()
-                # make sure the I strip are good candidates for bridging
-                # if math.degrees(dir0.angleBetween(dir1)) > 80: continue     # make sure strips are parallel enough
-                if math.degrees(dir0.angleBetween(Direction(sv1[0].co-sv0[0].co))) < 45: continue
-                if math.degrees(dir1.angleBetween(Direction(sv0[0].co-sv1[0].co))) < 45: continue
-                dist = min((v0.co-v1.co).length for v0 in sv0 for v1 in sv1)
-                if best_sv1 and best_dist < dist: continue
-                best_sv1 = sv1
-                best_dist = dist
-            if not best_sv1: continue
-            sv1,dist = best_sv1,best_dist
-            avg0 = (sv0[0].co-sv0[-1].co).length / (len(sv0)-1)
-            avg1 = (sv1[0].co-sv1[-1].co).length / (len(sv1)-1)
-
-            l0 = len(sv0)
-            if getattr(self, 'crosses', None) is None:
-                self.crosses = max(2, math.floor(dist / max(avg0,avg1)))
-            l1 = self.crosses
-
-            verts,edges,faces = [],[],[]
-            for i in range(l0):
-                for j in range(l1):
-                    if   j == 0:    verts += [sv0[i]]
-                    elif j == l1-1: verts += [sv1[i]]
-                    else:
-                        pi,pj = i / (l0-1), j / (l1-1)
-                        l,r = sv0[i].co,sv1[i].co
-                        lr = Vec(l)*(1-pj) + Vec(r)*pj
-                        verts += [nearest_sources_Point(lr)]
-            edges += [(i*l1+(j+0), i*l1+(j+1)) for i in range(l0) for j in range(l1-1)]
-            edges += [((i+0)*l1+j, (i+1)*l1+j) for j in range(1,l1-1) for i in range(l0-1)]
-            faces += [( (i+0)*l1+(j+0), (i+1)*l1+(j+0), (i+1)*l1+(j+1), (i+0)*l1+(j+1) ) for i in range(l0-1) for j in range(l1-1)]
-
-            self.previz += [{ 'type': 'I', 'data': shape0, 'verts': verts, 'edges': edges, 'faces': faces }]
+        def nearest(pt, no):
+            return pt
+            closest_dist = float('inf')
+            closest_pt = None
+            for m in [-1.0, -0.5, -0.25, -0.1, 0, 0.1, 0.25, 0.5, 1.0]:
+                p = pt.xyz + no.xyz * (self.scale * m)
+                npt, nno = nearest_point_normal_valid_sources(context, p)
+                dot = no.xyz.dot(nno)
+                dist = (pt.xyz - npt.xyz).length * abs(dot)
+                if dot < 0: dist += 1.0
+                if dist < closest_dist:
+                    closest_pt, closest_dist = npt, dist
+            return closest_pt
 
 
-        if False:
-            print('')
-            print('patches info:')
-            print('  %d edges' % len(edges))
-            print('  %d strips' % len(strips))
-            print('  %d corners' % len(corners))
-            print('  %d string corners' % len(string_corners))
-            print('  %d loop corners' % len(loop_corners))
-            print('  %d strings' % len(strings_strips))
-            print('  %d loops' % len(loops_strips))
-            for d,k in [('loop','O'),('loop','eye'),('loop','tri'),('loop','rect'),('loop','ngon'),('string','I'),('string','L'),('string','C'),('string','else')]:
-                print('  %d %s-shaped %s' % (len(self.shapes[k]), k, d))
+        # transform points
+        steps = 0
+        for istep in range(steps, 0, -1):
+            tx, ty = 0, 0
+            for (v, n, c) in zip(self.vps, self.vns, self.vcs):
+                if not c: continue
+                p, _ = xform(f, v, n, c)
+                d = M @ direction_to_bvec4(f.z)
+                hit_p = raycast_ray_valid_sources(context, (p, d))
+                hit_n = raycast_ray_valid_sources(context, (p, -d))
+                dist_p = (p - hit_p).length if hit_p else float('inf')
+                dist_n = (p - hit_n).length if hit_n else float('inf')
+                hit = hit_p if dist_p < dist_n else hit_n
+                if not hit: continue
+                hit = f.w2l_point(Mi @ hit)
+                tx += hit.x * hit.z
+                ty += hit.y * hit.z
+            tx = atan2(tx, self.scale)
+            ty = atan2(ty, self.scale)
+            f.rotate_about_y( tx * istep / steps * 0.1)
+            f.rotate_about_x(-ty * istep / steps * 0.1)
+        ptnos = [ xform(f, v, n, c) for (v, n, c) in zip(self.vps, self.vns, self.vcs) ]
 
-        tag_redraw_all('Patches recompute')
-        self.update_ui()
+        return ptnos
+
+        # relax
+        iterations = 100
+        time_step  = 0.01
+        spring_k = 0.05     # spring stiffness
+        spring_b = 0.95     # spring restitution
+        vel = [ Vector((0,0,0)) for v in self.ves ]
+        for iloop in range(iterations):
+            acc = [ Vector((0,0,0)) for v in self.ves ]
+            for v in self.ves:
+                if not self.ves[v]: continue
+                if self.vcs[v]: continue
+                if ptnos[v][0] is None: continue
+                good = { o:r for (o,r) in self.ves[v].items() if ptnos[o][0] is not None }
+                avg = sum((ptnos[v][0] - ptnos[o][0]).length for o in good) / len(good)
+                if avg < 0.00001: continue
+                for (o, rest_dist) in good.items():
+                    if ptnos[o][0] is None: continue
+                    delta_pos = (ptnos[o][0] - ptnos[v][0]).xyz
+                    delta_dist = delta_pos.length / avg - rest_dist
+                    delta_dir = delta_pos.normalized()
+                    delta_vel = delta_dir.dot(vel[o] - vel[v])
+                    force_magnitude = delta_dist * spring_k - delta_vel * spring_b
+                    force_vector = delta_dir * force_magnitude
+                    acc[v] += force_vector
+                    acc[o] -= force_vector
+            for v in self.ves:
+                vel[v] += acc[v] * time_step
+                ppt = ptnos[v][0]
+                npt = ppt + vector_to_bvec4(vel[v] * time_step) + vector_to_bvec4(acc[v] * (0.5 * time_step * time_step))
+                if self.vcs[v] or True:
+                    npt = nearest(npt, ptnos[v][1]) # nearest_point_valid_sources(context, npt.xyz)
+                    npt = ppt.xyz + (npt.xyz - ppt.xyz) * (iloop / (iterations-1))
+                ptnos[v][0] = point_to_bvec4(npt)
+                vel[v] = npt.xyz - ppt.xyz
+
+        return ptnos
+
+    def draw_postview(self, context):
+        if not self.mouse_hit or not self.mouse_ray[1]: return
+
+        viewport_size = (context.region.width, context.region.height)
+        p = self.mouse_hit['co_world']
+        z = self.compute_orientation(context)
+
+        gpustate.blend('ALPHA')
+        gpustate.depth_mask(False)
+
+        # draw below
+        gpustate.depth_test('GREATER')
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,0.5)), #co * self.below_alpha,
+            self.scale,
+            scale=1.0, # self.hit_scale_above,
+            thickness=1.0, #thickness,
+            viewport_size=viewport_size,
+        )
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,0.25)), #co * self.below_alpha,
+            self.scale * sqrt(2),
+            scale=1.0, # self.hit_scale_above,
+            thickness=1.0, #thickness,
+            viewport_size=viewport_size,
+        )
+
+        # # draw above
+        gpustate.depth_test('LESS_EQUAL')
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,1)), #co * self.below_alpha,
+            self.scale,
+            scale=1.0, # self.hit_scale_above,
+            thickness=2.0, #thickness,
+            viewport_size=viewport_size,
+        )
+        Drawing.draw_circle_3d(
+            p,
+            z,
+            Color4((1,1,0,0.5)), #co * self.below_alpha,
+            self.scale*sqrt(2),
+            scale=1.0, # self.hit_scale_above,
+            thickness=2.0, #thickness,
+            viewport_size=viewport_size,
+        )
+
+
+    def draw_postpixel(self, context):
+        if not self.RFCore.is_current_area(context): return
+
+        ptnos = self.compute_points(context)
+        # project to screen
+        pts = [ location_3d_to_region_2d(context.region, context.region_data, pt) if pt else None for (pt,no) in ptnos ]
+
+        theme = context.preferences.themes[0].view_3d
+        props = RF_Prefs.get_prefs(context)
+        highlight = props.highlight_color
+
+        color_point =               Color4((highlight[0], highlight[1], highlight[2], 1))
+        color_border_transparent =  Color4((highlight[0], highlight[1], highlight[2], 0))
+        color_border_mesh =         Color4((theme.edge_select[0], theme.edge_select[1], theme.edge_select[2], 1))
+        color_border_open =         Color4((highlight[0], highlight[1], highlight[2], 1.0))
+        color_stipple =             Color4((theme.face_select[0], theme.face_select[1], theme.face_select[2], 0))
+        color_mesh = theme.face_select
+        vertex_size = theme.vertex_size
+
+        with Drawing.draw(context, CC_2D_POINTS) as draw:
+            draw.point_size(vertex_size + 4)
+            draw.color(color_point)
+            for pt in pts:
+                if not pt: continue
+                draw.vertex(pt)
+
+        with Drawing.draw(context, CC_2D_LINES) as draw:
+            draw.line_width(2)
+            draw.stipple(pattern=[5,5], offset=0, color=color_stipple)
+            draw.color(color_border_mesh)
+            for (e0,e1) in self.es:
+                pt0, pt1 = pts[e0], pts[e1]
+                if not pt0 or not pt1: continue
+                draw.vertex(pt0).vertex(pt1)
+            draw.line_width(1)
+            draw.stipple(pattern=[5,0], offset=0, color=color_stipple)
+            for f in self.fs:
+                if not all(pts[i] for i in f): continue
+                for (e0, e1) in iter_pairs(f, True):
+                    pt0, pt1 = pts[e0], pts[e1]
+                    if not pt0 or not pt1: continue
+                    draw.vertex(pt0).vertex(pt1)
+
+        with Drawing.draw(context, CC_2D_TRIANGLES) as draw:
+            draw.color(color_mesh)
+            for f in self.fs:
+                if not all(pts[i] for i in f): continue
+                v0 = f[0]
+                pt0 = pts[v0]
+                for (v1, v2) in iter_pairs(f[1:], False):
+                    pt1, pt2 = pts[v1], pts[v2]
+                    draw.vertex(pt0).vertex(pt1).vertex(pt2)
+
+        gpustate.blend('ALPHA')
+        Drawing.draw2D_smooth_circle(context, self.mouse, self.scale, Color4((1,1,0,1)), width=3)
+        #Drawing.draw2D_smooth_circle(context, self.mouse, radius-1, color_in, width=1)
+        gpustate.blend('NONE')
+
+
+    def update(self, context, event):
+        self.mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+        self.mouse_hit = raycast_valid_sources(context, self.mouse)
+        self.mouse_ray = ray_from_mouse(context, event)
+
+        if event.type == 'ESC' and event.value == 'PRESS':
+            context.space_data.show_region_asset_shelf = True
+            return {'CANCELLED'}
+
+        if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
+            print(f'DONE!')
+
+            if self.mouse_hit is not None:
+                ptnos = self.compute_points(context)
+                bm, em = get_bmesh_emesh(context, ensure_lookup_tables=True)
+                bmvs = [ bm.verts.new(pt.xyz) if pt else None for (pt, _) in ptnos ]
+                bmes = [
+                    bm.edges.new((bmvs[i0],bmvs[i1]))
+                    for (i0,i1) in self.es
+                    if all([bmvs[i0] is not None, bmvs[i1] is not None])
+                ]
+                bmfs = [
+                    bm.faces.new((bmvs[i] for i in f))
+                    for f in self.fs
+                    if all(bmvs[i] is not None for i in f)
+                ]
+                bmops.deselect_all(bm)
+                for v in bmvs:
+                    if v is not None: bmops.select(bm, v)
+                bmops.flush_selection(bm, em)
+
+            context.space_data.show_region_asset_shelf = True
+            return {'FINISHED'}
+
+        if event.value == 'PRESS':
+            if event.type == 'WHEELUPMOUSE':
+                self.scale *= 1.1
+            if event.type == 'WHEELDOWNMOUSE':
+                self.scale /= 1.1
+            if event.type == 'ONE':
+                self.rotate += 0.1
+            if event.type == 'TWO':
+                self.rotate -= 0.1
+            if event.type == 'O':
+                n = len(self.ORIENTATIONS)
+                i = self.ORIENTATIONS.index(self.orientation)
+                o = 1 if not event.shift else n - 1
+                self.orientation = self.ORIENTATIONS[(i + o) % n]
+
+        context.area.tag_redraw()
+        return {'RUNNING_MODAL'}

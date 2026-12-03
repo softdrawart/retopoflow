@@ -1,9 +1,9 @@
 '''
-Copyright (C) 2023 CG Cookie
+Copyright (C) 2024 CG Cookie
 http://cgcookie.com
 hello@cgcookie.com
 
-Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
+Created by Jonathan Denning, Jonathan Lampel
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -19,736 +19,443 @@ Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 '''
 
-import os
-import math
-import time
-import random
+import bpy
+import bmesh
+from mathutils import Vector, Matrix
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from bpy.types import Context
 
-from mathutils import Matrix
+from ..rfbrushes.cut_brush import RFBrush_Cut
+from ..rfoverlays.loopstrip_selection_overlay import create_loopstrip_selection_overlay
 
-from ..rftool import RFTool
-from ..rfwidget import RFWidget
+from ..rftool_base import RFTool_Base
+from ..common.bmesh import get_bmesh_emesh, nearest_bmv_world, nearest_bme_world, bme_midpoint, get_boundary_strips_cycles
+from ..common.drawing import Drawing
+from ..common.icons import get_path_to_blender_icon
+from ..common.maths import view_forward_direction
+from ..common.operator import (
+    invoke_operator, execute_operator,
+    RFOperator, RFRegisterClass, RFOperator_Execute,
+    chain_rf_keymaps, wrap_property, poll_retopoflow,
+)
+from ..common.raycast import (
+    raycast_valid_sources,
+    raycast_point_valid_sources,
+    raycast_ray_valid_sources,
+    mouse_from_event,
+    nearest_point_valid_sources,
+    ray_from_point,
+)
+from ...addon_common.common import bmesh_ops as bmops
+from ...addon_common.common.blender import event_modifier_check
+from ...addon_common.common.blender_cursors import Cursors
+from ...addon_common.common.debug import debugger
+from ...addon_common.common.maths import Plane
+from ...addon_common.common.resetter import Resetter
+from ...addon_common.ext.circle_fit import hyperLSQ
 
-from ...addon_common.common import gpustate
-from ...addon_common.common.globals import Globals
-from ...addon_common.common.debug import dprint
-from ...addon_common.common.fsm import FSM
-from ...addon_common.common.drawing import Drawing, DrawCallbacks
-from ...addon_common.common.maths import Point, Normal, Vec2D, Plane, Vec
-from ...addon_common.common.profiler import profiler
-from ...addon_common.common.timerhandler import CallGovernor, StopwatchHandler
-from ...addon_common.common.utils import iter_pairs
-from ...addon_common.common import blender_preferences as bprefs
-from ...addon_common.common.blender import tag_redraw_all
+from ..rfoperators.quickswitch import RFOperator_Relax_QuickSwitch, RFOperator_Tweak_QuickSwitch
+from ..rfoperators.transform import RFOperator_Translate
+from ..rfoperators.maximize_watcher import RFOperator_MaximizeWatcher
 
-from ...config.options import options
+from ..rfpanels.mesh_cleanup_panel import draw_cleanup_panel
+from ..rfpanels.tweaking_panel import draw_tweaking_panel
+from ..rfpanels.mirror_panel import draw_mirror_panel, draw_mirror_popover
+from ..rfpanels.general_panel import draw_general_panel
+from ..rfpanels.help_panel import draw_help_panel
+from ..common.interface import draw_line_separator
 
-from .contours_ops import Contours_Ops
-from .contours_props import Contours_Props
-from .contours_utils import (
-    find_loops,
-    find_strings,
-    loop_plane, loop_radius,
-    Contours_Loop,
-    Contours_Utils,
+from ..preferences import RF_Prefs
+
+from .contours_logic import Contours_Logic
+from functools import wraps
+import itertools
+
+
+class RFOperator_Contours_Insert_Keymaps:
+    # used to collect redo shortcuts, which is filled in by redo_ fns below...
+    # note: cannot use RFOperator_Contours_Insert.rf_keymaps, because RFOperator_Contours_Insert
+    #       is not yet created!
+    rf_keymaps = []
+
+class RFOperator_Contours_Insert_Properties:
+    '''
+    bpy properties that are shared between insert operator and the modal operator
+    used to prevent duplicate code across both operators
+    '''
+
+    span_count: bpy.props.IntProperty(                  # pyright: ignore [reportUninitializedInstanceVariable]
+        name='Span Count',
+        description='Number of vertices to create in a new cut',
+        default=8,
+        min=3,
+        max=100,
+    )
+
+    process_source_method: bpy.props.EnumProperty(      # pyright: ignore [reportUninitializedInstanceVariable]
+        name='Process Source Method',
+        description="Source processing method",
+        items=[
+            ('walk', 'Walk', 'Process source accurately by walking the source mesh (slow but accurate)'),
+            ('skip', 'Skip (experimental)', 'Process source approximately by skipping about the source mesh'),
+            ('fast', 'Fast (experimental)', 'Process source approximately (fast but inaccurate)'),
+        ],
+        default='walk',
+    )
+
+
+class RFOperator_Contours_Insert(
+        RFOperator_Contours_Insert_Keymaps,
+        RFOperator_Contours_Insert_Properties,
+        RFOperator_Execute,
+    ):
+    bl_idname = 'retopoflow.contours_insert'
+    bl_label = 'Contours: Insert Stroke'
+    bl_description = 'Insert cut and extrude edges into a patch'
+    bl_options = { 'REGISTER', 'UNDO', 'INTERNAL' }
+
+    twist: bpy.props.IntProperty(
+        name='Rotate Cut',
+        description='Rotate cut',
+        default=0,
+    )
+
+    is_cycle: bpy.props.BoolProperty(
+        name='Cyclic Cut',
+        description='Force cut to be cyclic or strip',
+        default=False,  # will be set on initial cut
+    )
+
+    logic : Contours_Logic
+    contours_data = None
+
+    @staticmethod
+    def insert(context, hit, plane, circle_hit, span_count, process_source_method, hits):
+        RFOperator_Contours_Insert.logic = Contours_Logic(
+            context,
+            hit,
+            plane,
+            circle_hit,
+            span_count,
+            process_source_method,
+            hits,
+        )
+        RFOperator_Contours_Insert.reinsert(context)
+
+    @staticmethod
+    def reinsert(context):
+        logic = RFOperator_Contours_Insert.logic
+        bpy.ops.retopoflow.contours_insert(
+            'INVOKE_DEFAULT', True,
+            span_count=logic.span_count,
+            process_source_method=logic.process_source_method,
+            twist=logic.twist,
+            is_cycle=logic.cyclic,
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        logic = RFOperator_Contours_Insert.logic
+
+        if logic.action:
+            split = layout.split(factor=0.4)
+            col = split.column()
+            col.alignment='RIGHT'
+            col.label(text='Insert')
+            split.label(text=logic.action)
+
+        layout.prop(self, 'process_source_method', text='Method')
+
+        if logic.show_span_count:
+            layout.prop(self, 'span_count', text='Spans')
+
+        if logic.show_twist:
+            layout.prop(self, 'twist', text='Twist')
+
+        layout.row(heading='Cyclic').prop(self, 'is_cycle', text='')
+
+    def execute(self, context):
+        logic = RFOperator_Contours_Insert.logic
+
+        logic.span_count            = self.span_count
+        logic.process_source_method = self.process_source_method
+        logic.twist                 = self.twist
+        logic.cyclic                = self.is_cycle
+
+        try:
+            logic.update(context)
+        except Exception as e:
+            # TODO: revisit how this issue (#1376) is handled.
+            #       right now, the operator is simply cancelled, which could leave mesh in a weird state or remove
+            #       recently added stroke!
+            print(f'{type(self).__name__}.execute: Caught Exception {e}')
+            debugger.print_exception()
+            return {'CANCELLED'}
+
+        self.span_count            = logic.span_count
+        self.process_source_method = logic.process_source_method
+        self.twist                 = logic.twist
+        self.is_cycle              = logic.cyclic
+
+        return {'FINISHED'}
+
+    @staticmethod
+    def create_redo_operator(idname: str, description: str, keymap: dict, op_props: dict | None = None):
+        # add keymap to RFOperator_Contours_Insert.rf_keymaps
+        # note: still creating RFOperator_Contours_Insert, so using RFOperator_Contours_Insert_Keymaps.rf_keymaps
+        def _poll(context) -> bool:
+            last_op = context.window_manager.operators[-1].name if context.window_manager.operators else None
+            return last_op == RFOperator_Contours_Insert.bl_label
+
+        if op_props is not None:
+            op_props['km_poll'] = _poll
+
+        RFOperator_Contours_Insert_Keymaps.rf_keymaps.append( (f'retopoflow.{idname}', keymap, op_props) )
+        def wrapper(fn):
+            nonlocal _poll
+            @execute_operator(idname, description, options={'INTERNAL'})
+            @wraps(fn)
+            def wrapped(context):
+                if not _poll(context): return
+                fn(context, RFOperator_Contours_Insert.logic)
+                bpy.ops.ed.undo()
+                RFOperator_Contours_Insert.reinsert(context)
+            return wrapped
+        return wrapper
+
+    @create_redo_operator('contours_insert_spans_decreased', 'Reinsert cut with decreased spans', {'type': 'WHEELDOWNMOUSE', 'value': 'PRESS', 'ctrl': 1}, {'km_context': ('init', 'ready'), 'km_label': 'Change Spans'})
+    def decrease_spans(context, logic):
+        logic.span_count -= 1
+
+    @create_redo_operator('contours_insert_spans_increased', 'Reinsert cut with increased spans', {'type': 'WHEELUPMOUSE',   'value': 'PRESS', 'ctrl': 1})
+    def increase_spans(context, logic):
+        logic.span_count += 1
+
+    @create_redo_operator('contours_insert_twist_decreased', 'Reinsert cut with decreased twist', {'type': 'WHEELDOWNMOUSE', 'value': 'PRESS', 'shift': 1}, {'km_context': ('init', 'ready'), 'km_label': 'Change Twist'})
+    def decrease_spans(context, logic):
+        if logic.show_twist: logic.twist -= 5
+
+    @create_redo_operator('contours_insert_twist_increased', 'Reinsert cut with increased twist', {'type': 'WHEELUPMOUSE',   'value': 'PRESS', 'shift': 1})
+    def increase_spans(context, logic):
+        if logic.show_twist: logic.twist += 5
+
+
+
+class RFOperator_Contours(RFOperator_Contours_Insert_Properties, RFOperator):
+    bl_idname = 'retopoflow.contours'
+    bl_label = 'Contours'
+    bl_description = 'Retopologize cylindrical forms, like arms and legs'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'TOOLS'
+    bl_options = set()
+
+    loop_select_op = 'mesh.select_edge_loop_multi' if bpy.app.version >= (5, 1, 0) else 'mesh.loop_multi_select'
+
+    rf_keymaps = [
+        (bl_idname, {'type': 'LEFT_CTRL',  'value': 'PRESS'}, None),
+        (bl_idname, {'type': 'RIGHT_CTRL', 'value': 'PRESS'}, None),
+
+        (bl_idname, {'type': 'LEFTMOUSE', 'value': 'CLICK',        'ctrl': True}, {'km_context': ('init', 'ready'), 'km_label': 'Insert Strip'}),  # prevents object selection with Ctrl+LMB Click
+        (bl_idname, {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK', 'ctrl': True}, None),
+
+        # below is needed to handle case when CTRL is pressed when mouse is initially outside area
+        (bl_idname, {'type': 'MOUSEMOVE', 'value': 'ANY', 'ctrl': True}, {'km_context': 'insert', 'km_label': 'Draw Contour Stroke'}),
+
+        (loop_select_op, {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK'}, {'km_context': 'init', 'km_label': 'Select Strip'}),
+    ]
+    rf_status = {
+        'ready': ('LMB: Insert', ),
+        'insert': ('RMB: Cancel', )
+    }
+
+    sample_points: bpy.props.IntProperty(
+        name='Samples',
+        default=100,
+        min=10,
+        max=1000,
+    )
+    sample_width: bpy.props.FloatProperty(
+        name='Sample Width',
+        default=0.75,
+        min=0.10,
+        max=1.00,
+    )
+    select_loops: bpy.props.BoolProperty(
+        name = 'Tweak Loops',
+        description = 'Select and transform loops while tweaking edges with the mouse',
+        default = True
+    )
+
+    def init(self, context, event):
+        self.km_context = 'ready'
+        RFTool_Contours.rf_brush.set_operator(self)
+        self.tickle(context)
+
+    def finish(self, context):
+        self.set_statusbar_override(None)
+        self.km_context = 'init'
+        RFTool_Contours.rf_brush.set_operator(None)
+
+    def reset(self):
+        RFTool_Contours.rf_brush.reset()
+
+    def v_to_point(self, v, mouse0, mouse1):
+        vn = (4 * self.sample_width) * (v / 2)**3 + 0.5
+        return mouse0 + (mouse1 - mouse0) * vn
+
+    def process_cut(self, context:Context, hit:dict[str,...], plane:Plane, mouse0:Vector, mouse1:Vector):
+        n = self.sample_points // 2
+
+        hits_neg = list(itertools.takewhile(
+            bool,
+            (raycast_valid_sources(context, self.v_to_point(-(v+1) / n, mouse0, mouse1)) for v in range(n)),
+        ))
+        hit_mid = raycast_valid_sources(context, mouse0 + (mouse1 - mouse0) / 2)
+        hits_pos = list(itertools.takewhile(
+            bool,
+            (raycast_valid_sources(context, self.v_to_point(+(v+1) / n, mouse0, mouse1)) for v in range(n))
+        ))
+        hits = list(itertools.chain(hits_neg, [hit_mid], hits_pos))
+
+        # gather more hits to improve
+        rays_neg = [
+            (Vector((*hit['co_world'], 1.0)), ray_from_point(context, hit['co_world'])[1])
+            for hit in hits_neg
+        ]
+        pts_neg_back = [
+            raycast_ray_valid_sources(context, (p + d * 0.0001, d), world=True)
+            for (p, d) in rays_neg if p is not None and d is not None
+        ]
+        rays_pos = [
+            (Vector((*hit['co_world'], 1.0)), ray_from_point(context, hit['co_world'])[1])
+            for hit in hits_pos
+        ]
+        pts_pos_back = [
+            raycast_ray_valid_sources(context, (p + d * 0.0001, d), world=True)
+            for (p, d) in rays_pos if p is not None and d is not None
+        ]
+        points = list(itertools.chain(
+            [hit['co_world'] for hit in hits if hit],
+            pts_neg_back, pts_pos_back
+        ))
+        circle_hit = hyperLSQ([list(plane.w2l_point(pt).xy) for pt in points if pt])
+
+        RFOperator_Contours_Insert.insert(context, hit, plane, circle_hit, self.span_count, self.process_source_method, hits)
+
+    def update(self, context, event):
+        if event.value in {'CLICK', 'DOUBLE_CLICK'} and event_modifier_check(event, ctrl=True, shift=False, alt=False, oskey=False):
+            return {'RUNNING_MODAL'}
+
+        if RFTool_Contours.rf_brush.is_cancelled:
+            Cursors.restore()
+            self.tickle(context)
+            return {'CANCELLED'}
+
+        if RFTool_Contours.rf_brush.is_stroking():
+            self.set_statusbar_override(self.rf_status['insert'])
+            if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE', 'RIGHTMOUSE', 'ESC'}:
+                self.RFCore.handle_update(context, event)
+                return {'RUNNING_MODAL'}
+        else:
+            self.set_statusbar_override(None)
+            if not event.ctrl:
+                Cursors.restore()
+                self.tickle(context)
+                return {'FINISHED'}
+
+        Cursors.set('CROSSHAIR')
+        return {'PASS_THROUGH'} # allow other operators, such as UNDO!!!
+
+
+RFOperator_Contours_Overlay = create_loopstrip_selection_overlay(
+    'RFOperator_Contours_Selection_Overlay',
+    'retopoflow.contours',  # must match RFTool_base.bl_idname
+    'contours_overlay',
+    'Contours Selected Overlay',
+    False,
 )
 
-from ..rfwidgets.rfwidget_default import RFWidget_Default_Factory
-from ..rfwidgets.rfwidget_linecut import RFWidget_LineCut_Factory
+@execute_operator('switch_to_contours', 'RetopoFlow: Switch to Contours', fn_poll=poll_retopoflow)
+def switch_rftool(context):
+    RFTool_Contours.activate_tool(context)
 
 
-class Contours(RFTool, Contours_Ops, Contours_Props, Contours_Utils):
-    name        = 'Contours'
-    description = 'Retopologize cylindrical forms, like arms and legs'
-    icon        = 'contours-icon.png'
-    help        = 'contours.md'
-    shortcut    = 'contours tool'
-    statusbar   = '{{insert}} Insert contour\t{{increase count}} Increase segments\t{{decrease count}} Decrease segments\t{{fill}} Bridge'
-    ui_config   = 'contours_options.html'
+class RFTool_Contours(RFTool_Base):
+    bl_idname = "retopoflow.contours"
+    bl_label = "Contours"
+    bl_description = "Retopologize cylindrical forms, like arms and legs"
+    bl_icon = get_path_to_blender_icon('contours')
+    bl_widget = None
+    bl_operator = 'retopoflow.contours'
 
-    RFWidget_Default = RFWidget_Default_Factory.create()
-    RFWidget_Move    = RFWidget_Default_Factory.create(cursor='HAND')
-    RFWidget_LineCut = RFWidget_LineCut_Factory.create('Contours line cut')
+    rf_brush = RFBrush_Cut()
+    rf_overlay = RFOperator_Contours_Overlay
 
-    @RFTool.on_init
-    def init(self):
-        self.rfwidgets = {
-            'default': self.RFWidget_Default(self),
-            'cut':     self.RFWidget_LineCut(self),
-            'hover':   self.RFWidget_Move(self),
-        }
-        self.clear_widget()
+    props = None  # needed to reset properties
 
-    @RFTool.on_reset
-    def reset(self):
-        self.show_cut = False
-        self.show_arrows = False
-        self.pts = []
-        self.cut_pts = []
-        self.connected = False
-        self.cuts = []
-        self.crawl_viz = [] # for debugging
-        self.hovering_sel_edge = None
-        self.ui_initial_count = None
+    bl_keymap = chain_rf_keymaps(
+        RFOperator_Contours,
+        RFOperator_Contours_Insert,
+        RFOperator_MaximizeWatcher,
+        RFOperator_Translate,
+        RFOperator_Relax_QuickSwitch,
+        RFOperator_Tweak_QuickSwitch,
+    )
 
-    @RFTool.on_target_change
-    #@FSM.onlyinstate('main')
-    def update_target(self):
-        self.sel_edges = set(self.rfcontext.get_selected_edges())
-        #sel_faces = self.rfcontext.get_selected_faces()
+    def draw_settings(context, layout, tool):
+        prefs = RF_Prefs.get_prefs(context)
+        props_contours = tool.operator_properties(RFOperator_Contours.bl_idname)
+        RFTool_Contours.props = props_contours
 
-        # disable initial count input box if anything is selected
-        if not self.ui_initial_count:
-            self.ui_initial_count = self.document.body.getElementById('contours-initial-count')
-        if self.ui_initial_count:
-            self.ui_initial_count.disabled = bool(self.sel_edges)
-
-        # find verts along selected loops and strings
-        sel_loops = find_loops(self.sel_edges)
-        sel_strings = find_strings(self.sel_edges)
-
-        # filter out any loops or strings that are in the middle of a selected patch
-        def in_middle(bmvs, is_loop):
-            return any(len(bmv0.shared_edge(bmv1).link_faces) > 1 for bmv0,bmv1 in iter_pairs(bmvs, is_loop))
-        sel_loops = [loop for loop in sel_loops if not in_middle(loop, True)]
-        sel_strings = [string for string in sel_strings if not in_middle(string, False)]
-
-        # filter out long loops that wrap around patches, sharing edges with other strings
-        bmes = {bmv0.shared_edge(bmv1) for string in sel_strings for bmv0,bmv1 in iter_pairs(string,False)}
-        sel_loops = [loop for loop in sel_loops if not any(bmv0.shared_edge(bmv1) in bmes for bmv0,bmv1 in iter_pairs(loop,True))]
-
-        mirror_mod = self.rfcontext.rftarget.mirror_mod
-        symmetry_threshold = mirror_mod.symmetry_threshold
-        def get_string_length(string):
-            nonlocal mirror_mod, symmetry_threshold
-            c = len(string)
-            if c == 0: return 0
-            touches_mirror = False
-            (x0,y0,z0),(x1,y1,z1) = string[0].co,string[-1].co
-            if mirror_mod.x:
-                if abs(x0) < symmetry_threshold or abs(x1) < symmetry_threshold:
-                    c = (c - 1) * 2
-                    touches_mirror = True
-            if mirror_mod.y:
-                if abs(y0) < symmetry_threshold or abs(y1) < symmetry_threshold:
-                    c = (c - 1) * 2
-                    touches_mirror = True
-            if mirror_mod.z:
-                if abs(z0) < symmetry_threshold or abs(z1) < symmetry_threshold:
-                    c = (c - 1) * 2
-                    touches_mirror = True
-            if not touches_mirror: c -= 1
-            return c
-
-        self.loops_data = [{
-            'loop': loop,
-            'plane': loop_plane(loop),
-            'count': len(loop),
-            'radius': loop_radius(loop),
-            'cl': Contours_Loop(loop, True),
-            } for loop in sel_loops]
-        self.strings_data = [{
-            'string': string,
-            'plane': loop_plane(string),
-            'count': get_string_length(string),
-            'cl': Contours_Loop(string, False),
-            } for string in sel_strings]
-        self.sel_loops = [Contours_Loop(loop, True) for loop in sel_loops]
-
-        self._var_cut_count.disabled = True
-        if len(self.loops_data) == 1 and len(self.strings_data) == 0:
-            self._var_cut_count_value = self.loops_data[0]['count']
-            self._var_cut_count.disabled = any(len(e.link_edges)!=2 for e in self.loops_data[0]['loop'])
-        if len(self.strings_data) == 1 and len(self.loops_data) == 0:
-            self._var_cut_count_value = self.strings_data[0]['count']
-            self._var_cut_count.disabled = False
-
-    @FSM.on_state('main')
-    def main(self):
-        if not self.actions.using('action', ignoredrag=True):
-            # only update while not pressing action, because action includes drag, and
-            # the artist might move mouse off selected edge before drag kicks in!
-            self.hovering_sel_edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['action dist'], selected_only=True)
-
-        if self.actions.using_onlymods('insert'):
-            self.set_widget('cut')
-        elif self.hovering_sel_edge:
-            self.set_widget('hover')
+        if context.region.type == 'TOOL_HEADER':
+            layout.label(text='Insert:')
+            layout.prop(props_contours, 'span_count')
+            layout.prop(props_contours, 'process_source_method', text=f'')
+            if props_contours.process_source_method == 'fast':
+                layout.prop(props_contours, 'sample_points', text=f'Samples')
+                layout.prop(props_contours, 'sample_width', text=f'Width')
+            draw_line_separator(layout)
+            row = layout.row(align=True)
+            row.prop(props_contours, 'select_loops', text='Loops', toggle=True)
+            row.popover('RF_PT_TweakCommon')
+            row = layout.row(align=True)
+            row.popover('RF_PT_MeshCleanup', text='Clean Up')
+            row.operator("retopoflow.meshcleanup", text='', icon='PLAY').affect_all=False
+            draw_mirror_popover(context, layout)
+            if prefs.expand_offset:
+                layout.prop(context.scene.retopoflow, 'retopo_offset', text='Overlay Offset')
+            layout.popover('RF_PT_General', text='', icon='OPTIONS')
+            layout.popover('RF_PT_Help', text='', icon='INFO_LARGE' if bpy.app.version >= (4,3,0) else 'INFO')
         else:
-            self.set_widget('default')
-
-        if self.handle_inactive_passthrough(): return
-
-        if self.actions.pressed('grab'):
-            ''' grab for translations '''
-            self.move_done_pressed = 'confirm'
-            self.move_done_released = None
-            return 'grab'
-
-        if self.hovering_sel_edge:
-            if self.actions.pressed('action'):
-                # return self.action_setup()
-                self.move_done_pressed = None
-                self.move_done_released = 'action'
-                return 'grab'
-
-        if self.rfcontext.actions.pressed('rotate plane'):
-            ''' rotation of loops (NOT strips) about plane normal '''
-            return 'rotate plane'
-
-        if self.rfcontext.actions.pressed('rotate screen'):
-            ''' screen-space rotation of loops about plane origin '''
-            return 'rotate screen'
-
-        if self.rfcontext.actions.pressed('fill'):
-            self.fill()
-            return
-
-        if self.rfcontext.actions.pressed({'increase count', 'decrease count'}, unpress=False):
-            delta = 1 if self.rfcontext.actions.pressed('increase count') else -1
-            self.rfcontext.undo_push('change segment count', repeatable=True)
-            self.change_count(delta=delta)
-            return
-
-        if self.actions.pressed({'select paint', 'select paint add'}, unpress=False):
-            sel_only = self.actions.pressed('select paint')
-            return self.rfcontext.setup_smart_selection_painting(
-                {'edge'},
-                use_select_tool=True,
-                selecting=not sel_only,
-                deselect_all=sel_only,
-                # fn_filter_bmelem=self.filter_edge_selection,
-                kwargs_select={'supparts': False},
-                kwargs_deselect={'subparts': False},
-            )
-
-        if self.actions.pressed({'select path add'}):
-            return self.rfcontext.select_path(
-                {'edge'},
-                fn_filter_bmelem=self.filter_edge_selection,
-                kwargs_select={'supparts': False},
-            )
-
-        if self.actions.pressed({'select single', 'select single add'}, unpress=False):
-            self.sel_only = self.actions.pressed('select single')
-            self.actions.unpress()
-            self.select_single()
-            return
-
-        if self.rfcontext.actions.pressed({'select smart', 'select smart add'}, unpress=False):
-            self.select_single.cancel()
-            sel_only = self.rfcontext.actions.pressed('select smart')
-            self.rfcontext.actions.unpress()
-
-            self.rfcontext.undo_push('select smart')
-            edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=10)
-            if not edge:
-                if sel_only: self.rfcontext.deselect_all()
-                return
-            self.rfcontext.select_edge_loop(edge, only=sel_only, supparts=False)
-            return
-
-    @StopwatchHandler.delayed(time_delay=0.1)
-    def select_single(self):
-        bme,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['select dist'])
-        if not bme and not self.sel_only: return
-
-        self.rfcontext.undo_push('select')
-        if self.sel_only: self.rfcontext.deselect_all()
-        if not bme: return
-
-        if bme.select: self.rfcontext.deselect(bme, subparts=False)
-        else:          self.rfcontext.select(bme, supparts=False, only=self.sel_only)
-        self.rfcontext.dirty(selectionOnly=True)
-
-    @FSM.on_state('rotate plane', 'can enter')
-    def rotateplane_can_enter(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        if not sel_loops:
-            if self.strings_data:
-                self.rfcontext.alert_user('Can only plane-rotate complete loops that do not cross the symmetry plane')
-            else:
-                self.rfcontext.alert_user('Could not find valid loops to plane-rotate')
-            return False
-
-        self.move_cloops = [Contours_Loop(loop, True) for loop in sel_loops]
-        self.move_verts = [[bmv for bmv in cloop.verts] for cloop in self.move_cloops]
-        self.move_pts = [[Point(pt) for pt in cloop.pts] for cloop in self.move_cloops]
-        self.move_dists = [list(cloop.dists) for cloop in self.move_cloops]
-        self.move_circumferences = [cloop.circumference for cloop in self.move_cloops]
-        self.move_origins = [cloop.plane.o for cloop in self.move_cloops]
-        self.move_proj_dists = [list(cloop.proj_dists) for cloop in self.move_cloops]
-
-        self.move_cuts = []
-        for cloop in self.move_cloops:
-            xy = self.rfcontext.Point_to_Point2D(cloop.plane.o)
-            ray = self.rfcontext.Point2D_to_Ray(xy)
-            crawl = self.rfcontext.plane_intersection_crawl(ray, cloop.plane, walk_to_plane=True)
-            if not crawl:
-                dprint('could not crawl around sources for loop')
-                self.move_cuts += [None]
-                continue
-            crawl_pts = [c for _,c,_ in crawl]
-            connected = cloop.connected         # XXX why was `crawl[0][0] is not None` here?
-            crawl_pts,connected = self.rfcontext.clip_pointloop(crawl_pts, connected)
-            if not crawl_pts or connected != cloop.connected:
-                dprint('could not clip loop to symmetry')
-                self.move_cuts += [None]
-                continue
-            cl_cut = Contours_Loop(crawl_pts, connected)
-            cl_cut.align_to(cloop)
-            self.move_cuts += [cl_cut]
-        if not any(self.move_cuts):
-            self.rfcontext.alert_user('Could not find valid loops to plane-rotate')
-            dprint('Found no loops to shift')
-            return False
-
-    @FSM.on_state('rotate plane', 'enter')
-    def rotateplane_enter(self):
-        self.rot_axis = Vec((0,0,0))
-        self.rot_origin = Point.average(cut.get_origin() for cut in self.move_cuts if cut)
-        self.shift_about = self.rfcontext.Point_to_Point2D(self.rot_origin)
-        for cut in self.move_cuts:
-            if not cut: continue
-            a = cut.get_normal()
-            o = cut.get_origin()
-            if self.rot_axis.dot(a) < 0: a = -a
-            self.rot_axis += a
-        self.rot_axis.normalize()
-        p0 = next(iter(cut.get_origin() for cut in self.move_cuts if cut))
-        p1 = p0 + self.rot_axis * 0.001
-        self.rot_axis2D = (self.rfcontext.Point_to_Point2D(p1) - self.rfcontext.Point_to_Point2D(p0))
-        self.rot_axis2D.normalize()
-        self.rot_perp2D = Vec2D((self.rot_axis2D.y, -self.rot_axis2D.x))
-        # print(self.rot_axis, self.rot_axis2D, self.rot_perp2D)
-
-        self.rfcontext.undo_push('rotate plane contours')
-
-        self.mousedown = self.rfcontext.actions.mouse
-
-        self._timer = self.actions.start_timer(120.0)
-        self.rfcontext.split_target_visualization(verts=[v for vs in self.move_verts for v in vs])
-        self.rfcontext.set_accel_defer(True)
-
-    @FSM.on_state('rotate plane')
-    @profiler.function
-    def rotateplane_main(self):
-        if self.rfcontext.actions.pressed('confirm'):
-            return 'main'
-        if self.rfcontext.actions.pressed('cancel'):
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-        if self.rfcontext.actions.pressed('rotate screen'):
-            self.rfcontext.undo_cancel()
-            return 'rotate screen'
-
-        if not self.actions.mousemove_stop: return
-        # # only update cut on timer events and when mouse has moved
-        # if not self.rfcontext.actions.timer: return
-
-        delta = Vec2D(self.rfcontext.actions.mouse - self.mousedown)
-        shift_offset = self.rfcontext.drawing.unscale(self.rot_perp2D.dot(delta)) / 1000
-        up_dir = self.rfcontext.Vec_up()
-
-        raycast,project = self.rfcontext.raycast_sources_Point2D,self.rfcontext.Point_to_Point2D
-        for i_cloop in range(len(self.move_cloops)):
-            cloop  = self.move_cloops[i_cloop]
-            cl_cut = self.move_cuts[i_cloop]
-            if not cl_cut: continue
-            shift_dir = 1 if cl_cut.get_normal().dot(self.rot_axis) > 0 else -1
-
-            verts  = self.move_verts[i_cloop]
-            dists  = self.move_dists[i_cloop]
-            proj_dists = self.move_proj_dists[i_cloop]
-            circumference = self.move_circumferences[i_cloop]
-
-            lc = cl_cut.circumference
-            shft = (cl_cut.offset + shift_offset * shift_dir * lc) % lc
-            ndists = [shft] + [0.999 * lc * (d/circumference) for d in dists]
-            i,dist = 0,ndists[0]
-            l = len(ndists)-1 if cloop.connected else len(ndists)
-            for c0,c1 in cl_cut.iter_pts(repeat=True):
-                d = (c1-c0).length
-                while dist - d <= 0:
-                    # create new vert between c0 and c1
-                    p = c0 + (c1 - c0) * (dist / d) + (cloop.plane.n * proj_dists[i])
-                    p,n,_,_ = self.rfcontext.nearest_sources_Point(p)
-                    verts[i].co = p
-                    verts[i].normal = n
-                    i += 1
-                    if i == l: break
-                    dist += ndists[i]
-                dist -= d
-                if i == l: break
-
-            self.rfcontext.update_verts_faces(verts)
-        self.rfcontext.dirty()
-
-    @FSM.on_state('rotate plane', 'exit')
-    def rotateplane_exit(self):
-        self._timer.done()
-        self.rfcontext.clear_split_target_visualization()
-        self.rfcontext.set_accel_defer(False)
-        tag_redraw_all('Contours finish rotate')
-
-
-    def action_setup(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        sel_strings = find_strings(sel_edges, min_length=2)
-        if not sel_loops or sel_strings: return
-
-        # prefer to move loops over strings
-        if sel_loops: self.move_cloops = [Contours_Loop(loop, True) for loop in sel_loops]
-        else: self.move_cloops = [Contours_Loop(string, False) for string in sel_strings]
-        self.move_verts = [[bmv for bmv in cloop.verts] for cloop in self.move_cloops]
-        self.move_pts = [[Point(pt) for pt in cloop.pts] for cloop in self.move_cloops]
-        self.move_dists = [list(cloop.dists) for cloop in self.move_cloops]
-        self.move_circumferences = [cloop.circumference for cloop in self.move_cloops]
-        self.move_origins = [cloop.plane.o for cloop in self.move_cloops]
-        self.move_orig_origins = [Point(p) for p in self.move_origins]
-        self.move_proj_dists = [list(cloop.proj_dists) for cloop in self.move_cloops]
-
-        #self.grab_along = self.rfcontext.Point_to_Point2D(sum(self.move_origins, Vec((0,0,0))) / len(self.move_origins))
-        #self.rotate_start = math.atan2(self.rotate_about.y - self.mousedown.y, self.rotate_about.x - self.mousedown.x)
-
-        self.mousedown = self.actions.mouse
-        self.move_prevmouse = None
-
-        return self.rfcontext.setup_action()
-
-    def action_callback(self, val):
-        pass
-
-
-
-    @FSM.on_state('grab', 'can enter')
-    def grab_can_enter(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        sel_strings = find_strings(sel_edges, min_length=2)
-        return bool(sel_loops or sel_strings)
-
-    @FSM.on_state('grab', 'enter')
-    def grab_enter(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        sel_strings = find_strings(sel_edges, min_length=2)
-
-        # prefer to move loops over strings
-        if sel_loops: self.move_cloops = [Contours_Loop(loop, True) for loop in sel_loops]
-        else: self.move_cloops = [Contours_Loop(string, False) for string in sel_strings]
-        self.move_verts = [[bmv for bmv in cloop.verts] for cloop in self.move_cloops]
-        self.move_pts = [[Point(pt) for pt in cloop.pts] for cloop in self.move_cloops]
-        self.move_dists = [list(cloop.dists) for cloop in self.move_cloops]
-        self.move_circumferences = [cloop.circumference for cloop in self.move_cloops]
-        self.move_origins = [cloop.plane.o for cloop in self.move_cloops]
-        self.move_orig_origins = [Point(p) for p in self.move_origins]
-        self.move_proj_dists = [list(cloop.proj_dists) for cloop in self.move_cloops]
-
-        self.rfcontext.undo_push('grab contours')
-
-        #self.grab_along = self.rfcontext.Point_to_Point2D(sum(self.move_origins, Vec((0,0,0))) / len(self.move_origins))
-        #self.rotate_start = math.atan2(self.rotate_about.y - self.mousedown.y, self.rotate_about.x - self.mousedown.x)
-
-        self.grab_opts = {
-            'mousedown': self.actions.mouse,
-            'timer': self.actions.start_timer(120.0),
-        }
-        self.rfcontext.split_target_visualization(verts=[v for vs in self.move_verts for v in vs])
-        self.rfcontext.set_accel_defer(True)
-
-
-    @FSM.on_state('grab')
-    @profiler.function
-    def grab(self):
-        opts = self.grab_opts
-
-        if self.rfcontext.actions.pressed(self.move_done_pressed):
-            return 'main'
-        if self.rfcontext.actions.released(self.move_done_released, ignoredrag=True):
-            return 'main'
-        if self.rfcontext.actions.pressed('cancel'):
-            self.rfcontext.actions.unuse(self.move_done_released, ignoremods=True, ignoremulti=True)
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-        if not self.actions.mousemove_stop: return
-        # # only update cut on timer events and when mouse has moved
-        # if not self.rfcontext.actions.timer: return
-
-        delta = Vec2D(self.actions.mouse - opts['mousedown'])
-        # print(f'contours.grab: {delta}')
-        # self.crawl_viz = []
-
-        raycast,project = self.rfcontext.raycast_sources_Point2D,self.rfcontext.Point_to_Point2D
-        for i_cloop in range(len(self.move_cloops)):
-            cloop  = self.move_cloops[i_cloop]
-            verts  = self.move_verts[i_cloop]
-            pts    = self.move_pts[i_cloop]
-            dists  = self.move_dists[i_cloop]
-            origin = self.move_origins[i_cloop]
-            proj_dists = self.move_proj_dists[i_cloop]
-            circumference = self.move_circumferences[i_cloop]
-
-            depth = self.rfcontext.Point_to_depth(origin)
-            if depth is None: continue
-            origin2D_new = self.rfcontext.Point_to_Point2D(origin) + delta
-            origin_new = self.rfcontext.Point2D_to_Point(origin2D_new, depth)
-            plane_new = Plane(origin_new, cloop.plane.n)
-            ray_new = self.rfcontext.Point2D_to_Ray(origin2D_new)
-            crawl = self.rfcontext.plane_intersection_crawl(ray_new, plane_new, walk_to_plane=True)
-            if not crawl: continue
-            crawl_pts = [c for _,c,_ in crawl]
-            # self.crawl_viz += [crawl_pts]
-            connected = crawl[0][0] is not None
-            crawl_pts,nconnected = self.rfcontext.clip_pointloop(crawl_pts, connected)
-            connected = nconnected
-            if not crawl_pts or connected != cloop.connected: continue
-            cl_cut = Contours_Loop(crawl_pts, connected)
-
-            cl_cut.align_to(cloop)
-            lc = cl_cut.circumference
-            ndists = [cl_cut.offset] + [0.999 * lc * (d/circumference) for d in dists]
-            i,dist = 0,ndists[0]
-            l = len(ndists)-1 if cloop.connected else len(ndists)
-            for c0,c1 in cl_cut.iter_pts(repeat=True):
-                d = max(0.000001, (c1-c0).length)
-                while dist - d <= 0:
-                    # create new vert between c0 and c1
-                    p = c0 + (c1 - c0) * (dist / d) + (cloop.plane.n * proj_dists[i])
-                    p,_,_,_ = self.rfcontext.nearest_sources_Point(p)
-                    verts[i].co = p
-                    i += 1
-                    if i == l: break
-                    dist += ndists[i]
-                dist -= d
-                if i == l: break
-
-            self.rfcontext.update_verts_faces(verts)
-        self.rfcontext.dirty()
-
-    @FSM.on_state('grab', 'exit')
-    def grab_exit(self):
-        self.grab_opts['timer'].done()
-        self.rfcontext.set_accel_defer(False)
-        self.rfcontext.clear_split_target_visualization()
-        tag_redraw_all('Contours finish grab')
-
-
-    @FSM.on_state('rotate screen', 'can enter')
-    def rotatescreen_can_enter(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        sel_strings = find_strings(sel_edges, min_length=2)
-        return sel_loops or sel_strings
-
-    @FSM.on_state('rotate screen', 'enter')
-    def rotatescreen_enter(self):
-        sel_edges = self.rfcontext.get_selected_edges()
-        sel_loops = find_loops(sel_edges)
-        sel_strings = find_strings(sel_edges, min_length=2)
-
-        # prefer to move loops over strings
-        if sel_loops: self.move_cloops = [Contours_Loop(loop, True) for loop in sel_loops]
-        else: self.move_cloops = [Contours_Loop(string, False) for string in sel_strings]
-        self.move_verts = [[bmv for bmv in cloop.verts] for cloop in self.move_cloops]
-        self.move_pts = [[Point(pt) for pt in cloop.pts] for cloop in self.move_cloops]
-        self.move_dists = [list(cloop.dists) for cloop in self.move_cloops]
-        self.move_circumferences = [cloop.circumference for cloop in self.move_cloops]
-        self.move_origins = [cloop.plane.o for cloop in self.move_cloops]
-        self.move_proj_dists = [list(cloop.proj_dists) for cloop in self.move_cloops]
-
-        self.rfcontext.undo_push('rotate screen contours')
-
-        self.mousedown = self.rfcontext.actions.mouse
-
-        self.rotate_about = self.rfcontext.Point_to_Point2D(sum(self.move_origins, Vec((0,0,0))) / len(self.move_origins))
-        self.rotate_start = math.atan2(self.rotate_about.y - self.mousedown.y, self.rotate_about.x - self.mousedown.x)
-
-        self._timer = self.actions.start_timer(120.0)
-        self.rfcontext.split_target_visualization(verts=[v for vs in self.move_verts for v in vs])
-        self.rfcontext.set_accel_defer(True)
-
-    @FSM.on_state('rotate screen')
-    @profiler.function
-    def rotatescreen_main(self):
-        if self.rfcontext.actions.pressed('confirm'):
-            return 'main'
-        if self.rfcontext.actions.pressed('cancel'):
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-        if self.rfcontext.actions.pressed('rotate plane'):
-            self.rfcontext.undo_cancel()
-            return 'rotate plane'
-
-        if not self.actions.mousemove_stop: return
-        # # only update cut on timer events and when mouse has moved
-        # if not self.rfcontext.actions.timer: return
-
-        delta = Vec2D(self.rfcontext.actions.mouse - self.rotate_about)
-        rotate = (math.atan2(delta.y, delta.x) - self.rotate_start + math.pi) % (math.pi * 2)
-
-        raycast,project = self.rfcontext.raycast_sources_Point2D,self.rfcontext.Point_to_Point2D
-        for i_cloop in range(len(self.move_cloops)):
-            cloop  = self.move_cloops[i_cloop]
-            verts  = self.move_verts[i_cloop]
-            pts    = self.move_pts[i_cloop]
-            dists  = self.move_dists[i_cloop]
-            origin = self.move_origins[i_cloop]
-            proj_dists = self.move_proj_dists[i_cloop]
-            circumference = self.move_circumferences[i_cloop]
-
-            origin2D = self.rfcontext.Point_to_Point2D(origin)
-            ray = self.rfcontext.Point_to_Ray(origin)
-            rmat = Matrix.Rotation(rotate, 4, -ray.d)
-            normal = rmat @ cloop.plane.n
-            plane = Plane(cloop.plane.o, normal)
-            ray = self.rfcontext.Point2D_to_Ray(origin2D)
-            crawl = self.rfcontext.plane_intersection_crawl(ray, plane, walk_to_plane=True)
-            if not crawl: continue
-            crawl_pts = [c for _,c,_ in crawl]
-            connected = crawl[0][0] is not None
-            crawl_pts,connected = self.rfcontext.clip_pointloop(crawl_pts, connected)
-            if not crawl_pts or connected != cloop.connected: continue
-            cl_cut = Contours_Loop(crawl_pts, connected)
-
-            cl_cut.align_to(cloop)
-            lc = cl_cut.circumference
-            ndists = [cl_cut.offset] + [0.999 * lc * (d/circumference) for d in dists]
-            i,dist = 0,ndists[0]
-            l = len(ndists)-1 if cloop.connected else len(ndists)
-            for c0,c1 in cl_cut.iter_pts(repeat=True):
-                d = (c1-c0).length
-                d = max(0.00000001, d)
-                while dist - d <= 0:
-                    # create new vert between c0 and c1
-                    p = c0 + (c1 - c0) * (dist / d) + (cloop.plane.n * proj_dists[i])
-                    p,_,_,_ = self.rfcontext.nearest_sources_Point(p)
-                    verts[i].co = p
-                    i += 1
-                    if i == l: break
-                    dist += ndists[i]
-                dist -= d
-                if i == l: break
-
-            self.rfcontext.update_verts_faces(verts)
-        self.rfcontext.dirty()
-
-    @FSM.on_state('rotate screen', 'exit')
-    def rotatescreen_exit(self):
-        self._timer.done()
-        self.rfcontext.clear_split_target_visualization()
-        self.rfcontext.set_accel_defer(False)
-        tag_redraw_all('Contours finish rotate')
-
-
-    @RFWidget.on_action('Contours line cut')
-    def new_line(self):
-        xy0,xy1 = self.rfwidgets['cut'].line2D
-        if not xy0 or not xy1: return
-        if (xy1-xy0).length < 0.001: return
-        xy01 = xy0 + (xy1-xy0) / 2
-        plane = self.rfcontext.Point2D_to_Plane(xy0, xy1)
-        ray = self.rfcontext.Point2D_to_Ray(xy01)
-        self.new_cut(ray, plane, walk_to_plane=False, check_hit=xy01)
-
-    @DrawCallbacks.on_draw('post2d')
-    @FSM.onlyinstate('rotate screen')
-    def draw_post2d_rotate_screenspace(self):
-        gpustate.blend('ALPHA')
-        Globals.drawing.draw2D_line(
-            self.rotate_about,
-            self.rfcontext.actions.mouse,
-            (1.0, 1.0, 0.1, 1.0), color1=(1.0, 1.0, 0.1, 0.0),
-            width=2, stipple=[2, 2]
-        )
-
-    @DrawCallbacks.on_draw('post2d')
-    @FSM.onlyinstate('rotate plane')
-    def draw_post2d_rotate_plane(self):
-        gpustate.blend('ALPHA')
-        Globals.drawing.draw2D_line(
-            self.shift_about + self.rot_axis2D * 1000,
-            self.shift_about - self.rot_axis2D * 1000,
-            (0.1, 1.0, 1.0, 1.0), color1=(0.1, 1.0, 1.0, 0.0),
-            width=2, stipple=[2,2],
-        )
-
-    @DrawCallbacks.on_draw('post2d')
-    @FSM.onlyinstate('grab')
-    def draw_post2d_grab(self):
-        project = self.rfcontext.Point_to_Point2D
-        intersect = self.rfcontext.raycast_sources_Point2D
-        delta = Vec2D(self.actions.mouse - self.grab_opts['mousedown'])
-        c0_good, c1_good = (1.0, 0.1, 1.0, 0.5), (1.0, 0.1, 1.0, 0.0)
-        c0_bad,  c1_bad  = (1.0, 0.1, 0.1, 1.0), (1.0, 0.1, 0.1, 0.0)
-        gpustate.blend('ALPHA')
-        for o in self.move_origins:
-            p0, p1 = project(o), project(o) + delta
-            _p,_,_,_ = intersect(p1)
-            Globals.drawing.draw2D_line(
-                p0, p1,
-                (c0_good if _p else c0_bad), color1=(c1_good if _p else c1_bad),
-                width=2, stipple=[2,2],
-            )
-
-    @DrawCallbacks.on_draw('post2d')
-    def draw_post2d(self):
-        point_to_point2d = self.rfcontext.Point_to_Point2D
-        is_visible = lambda p: self.rfcontext.is_visible(p, occlusion_test_override=True)
-        up = self.rfcontext.Vec_up()
-        size_to_size2D = self.rfcontext.size_to_size2D
-        text_draw2D = self.rfcontext.drawing.text_draw2D
-        self.rfcontext.drawing.set_font_size(12)
-
-        bmv_count = set()
-        bmv_count_loops = {}
-        bmv_count_strings = {}
-
-        for loop_data in self.loops_data:
-            loop = loop_data['loop']
-            radius = loop_data['radius']
-            count = loop_data['count']
-            plane = loop_data['plane']
-            cl = loop_data['cl']
-
-            # draw segment count label
-            loop = [vert for vert in loop if vert.is_valid]
-            loop = [(vert, point_to_point2d(vert.co)) for vert in loop if is_visible(vert.co)]
-            if loop:
-                bmv = max(loop, key=lambda bmvp2d:bmvp2d[1].y)[0]
-                if bmv not in bmv_count_loops: bmv_count_loops[bmv] = []
-                bmv_count_loops[bmv].append(count)
-                bmv_count.add(bmv)
-
-        for string_data in self.strings_data:
-            string = string_data['string']
-            count = string_data['count']
-            plane = string_data['plane']
-
-            # draw segment count label
-            string = [vert for vert in string if vert.is_valid]
-            string = [(vert, point_to_point2d(vert.co)) for vert in string if is_visible(vert.co)]
-            if string:
-                bmv = max(string, key=lambda bmvp2d:bmvp2d[1].y)[0]
-                if bmv not in bmv_count_strings: bmv_count_strings[bmv] = []
-                bmv_count_strings[bmv].append(count)
-                bmv_count.add(bmv)
-
-        for bmv in bmv_count:
-            counts_loops = sorted(bmv_count_loops.get(bmv, []))
-            counts_strings = sorted(bmv_count_strings.get(bmv, []))
-            s_loops = ','.join(map(str, counts_loops))
-            s_strings = ','.join(map(str, counts_strings))
-            xy = point_to_point2d(bmv.co)
-            xy.y += 10
-            if s_loops:
-                text_draw2D('O: ' + s_loops, xy, color=(1,1,0,1), dropshadow=(0,0,0,0.5))
-                xy.y += 10
-            if s_strings:
-                text_draw2D('C: ' + s_strings, xy, color=(0,1,1,1), dropshadow=(0,0,0,0.5))
-
+            header, panel = layout.panel(idname='contours_cut_panel', default_closed=False)
+            header.label(text="Insert")
+            if panel:
+                panel.prop(props_contours, 'span_count')
+                panel.prop(props_contours, 'process_source_method', text=f'Method')
+                if props_contours.process_source_method == 'fast':
+                    panel.prop(props_contours, 'sample_points', text=f'Samples')
+                    panel.prop(props_contours, 'sample_width', text=f'Width')
+            draw_tweaking_panel(context, layout)
+            draw_cleanup_panel(context, layout)
+            draw_mirror_panel(context, layout)
+            draw_general_panel(context, layout)
+            draw_help_panel(context, layout)
+
+    @classmethod
+    def activate(cls, context):
+        prefs = RF_Prefs.get_prefs(context)
+        cls.resetter = Resetter('Contours')
+        if prefs.setup_automerge:
+            cls.resetter['context.tool_settings.use_mesh_automerge'] = True
+        if prefs.setup_snapping:
+            cls.resetter.store('context.tool_settings.snap_elements_base')
+            cls.resetter['context.tool_settings.snap_elements_individual'] = {'FACE_NEAREST'}
+        if prefs.setup_selection_mode:
+            cls.resetter['context.tool_settings.mesh_select_mode'] = [False, True, False]
+
+    @classmethod
+    def deactivate(cls, context):
+        cls.resetter.reset()
+        cls.rf_brush.stop()

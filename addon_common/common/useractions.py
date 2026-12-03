@@ -174,10 +174,6 @@ trackpad_actions = {
     'MOUSEROTATE', 'MOUSESMARTZOOM',
 }
 
-nav_actions = {
-    'ALT+MIDDLEMOUSE',
-}
-
 modifier_actions = {
     'OSKEY',
     'LEFT_CTRL', 'LEFT_SHIFT', 'LEFT_ALT',
@@ -240,6 +236,30 @@ blender_operator_keymaps = [
     },
 ]
 
+def get_kmi_properties(kmi):
+    return {
+        k: getattr(kmi.properties, k)
+        for k in dir(kmi.properties)
+        if k not in {'__doc__', '__module__', '__slots__', 'bl_rna', 'rna_type'}
+    }
+
+def event_match_blenderop(event, blenderop):
+    for kmi in blenderop_to_kmis(blenderop):
+        if event.ctrl  != kmi.ctrl_ui:  continue
+        if event.alt   != kmi.alt_ui:   continue
+        if event.shift != kmi.shift_ui: continue
+        if event.oskey != kmi.oskey_ui: continue
+        if event.type  != kmi.type:     continue
+        if event.value != kmi.value:    continue
+        # print(kmi)
+        # for k in dir(kmi):
+        #     print(f'  {k}={getattr(kmi,k)}')
+        #     if k == 'properties':
+        #         for k2 in dir(kmi.properties):
+        #             print(f'    {k2}={getattr(kmi.properties, k2)}')
+        return kmi
+    return None
+
 def blenderop_to_kmis(blenderop):
     keymaps = bpy.context.window_manager.keyconfigs.user.keymaps
     i18n_translate = bpy.app.translations.pgettext                  # bpy.app.translations.pgettext tries to translate the given parameter
@@ -251,7 +271,8 @@ def blenderop_to_kmis(blenderop):
     okeymap, ooperator = m['keymap'], m['operator']
     tkeymap, toperator = i18n_translate(okeymap), i18n_translate(ooperator)
     keymap = keymaps.get(okeymap, None) or keymaps.get(tkeymap, None)
-    if not keymap: return set()
+    if not keymap:
+        return set()
     return {
         kmi
         for kmi in keymap.keymap_items
@@ -335,7 +356,7 @@ class Actions:
         self.keymaps_blender_operators = Dict(get_default_fn=list)
 
         # fill in universal and action keymaps
-        self.keymaps_universal['navigate'] = trackpad_actions | ndof_actions | nav_actions
+        self.keymaps_universal['navigate'] = trackpad_actions | ndof_actions
         for group in blender_operator_keymaps:
             group_name, blenderops = group['name'], group['operators']
 
@@ -362,10 +383,6 @@ class Actions:
         self.reset_state(all_state=True)
 
     def update_context(self, context):
-        self.context = context
-        self.screen  = context.screen
-        self.window  = context.window
-
         # try to find area, region, space, region_3d
         try:
             self.area   = get_view3d_area(context)
@@ -696,7 +713,7 @@ class Actions:
     def warp_mouse(self, xy:Point2D):
         rx,ry = self.region.x,self.region.y
         mx,my = xy
-        self.context.window.cursor_warp(rx + mx, ry + my)
+        bpy.context.window.cursor_warp(rx + mx, ry + my)
 
     def valid_mouse(self):
         if self.mouse is None: return False
@@ -708,7 +725,7 @@ class Actions:
         return action_to_char.get(ftype, '')
 
     def start_timer(self, hz, enabled=True):
-        return TimerHandler(hz, context=self.context, enabled=enabled)
+        return TimerHandler(hz, context=bpy.context, enabled=enabled)
 
 
 class ActionHandler:
@@ -737,8 +754,3 @@ class ActionHandler:
         if not ActionHandler._actions: return
         ActionHandler._actions.done()
         ActionHandler._actions = None
-
-
-
-
-

@@ -21,14 +21,15 @@ Created by Jonathan Denning, Jonathan Williamson
 
 import re
 import random
+import numpy as np
 from math import sqrt, acos, cos, sin, floor, ceil, isinf, sqrt, pi, isnan
 from typing import List
-from itertools import chain
+from itertools import combinations
 
 import gpu
 from mathutils import Matrix, Vector, Quaternion
-from bmesh.types import BMVert
-from mathutils.geometry import intersect_line_plane, intersect_point_tri
+from bmesh.types import BMVert, BMFace
+from mathutils.geometry import intersect_line_plane, intersect_point_tri, intersect_point_tri_2d
 
 from .colors import colorname_to_color
 from .decorators import stats_wrapper, blender_version_wrapper
@@ -442,8 +443,13 @@ class Direction(VecUtils, Entity3D):
         self.z *= -1
         return self
 
-    def angleBetween(self, other):
+    def angle_between(self, other):
+        return self.angle(other, 0)
         return acos(mid(-1, 1, self.dot(other.normalized())))
+    def signed_angle_between(self, other, up):
+        angle = self.angle_between(other)
+        cross = self.cross(other).dot(up)
+        return angle * sign(cross)
 
     def from_vector(self, v):
         super().from_vector(v)
@@ -666,19 +672,25 @@ class Plane(Entity3D):
         n = Normal((p1 - p0).cross(p2 - p0)).normalize()
         return cls(o, n)
 
-    def __init__(self, o: Point, n: Normal):
+    @classmethod
+    def fit_to_points(cls, points: List[Point]):
+        center = Point.average(points)
+        lpoints = np.matrix([co - center for co in points]).T
+        svd = np.linalg.svd(lpoints)
+        left = svd[0]
+        x = Direction(np.array(left[:,0]).flatten())
+        y = Direction(np.array(left[:,1]).flatten())
+        z = Direction(np.array(left[:,2]).flatten())
+        return Plane(center, x=x, y=y, z=z)
+
+    def __init__(self, o:Point, n:Normal=None, x:Direction=None, y:Direction=None, z:Direction=None):
         self.o = o
-        self.n = n
-        self.d = o.dot(n)
+        self.frame = Frame(self.o, x=x, y=y, z=z or n)
+        self.n = Normal(self.frame.z)
+        self.d = o.dot(self.n)
 
-    def __str__(self):
-        return '<Plane (%0.4f, %0.4f, %0.4f), (%0.4f, %0.4f, %0.4f)>' % (
-            self.o.x, self.o.y, self.o.z,
-            self.n.x, self.n.y, self.n.z
-        )
-
-    def __repr__(self):
-        return self.__str__()
+    def __str__(self):  return f'<Plane {self.o}, {self.n}>'
+    def __repr__(self): return self.__str__()
 
     def side(self, p: Point, threshold=zero_threshold):
         d = (p - self.o).dot(self.n)
@@ -686,14 +698,23 @@ class Plane(Entity3D):
             return 0
         return -1 if d < 0 else 1
 
-    def distance_to(self, p: Point):
+    def distance_to(self, p: Point|Vector) -> float:
         return abs((p - self.o).dot(self.n))
 
-    def signed_distance_to(self, p: Point):
+    def signed_distance_to(self, p: Point|Vector) -> float:
         return (p - self.o).dot(self.n)
 
-    def project(self, p: Point):
+    def project(self, p: Point|Vector) -> Vector:
         return p + self.n * (self.o - p).dot(self.n)
+
+    def w2l_point(self, p: Point|Vector) -> Vector:
+        return self.frame.w2l_point(p)
+    def l2w_point(self, p: Point|Vector) -> Vector:
+        return self.frame.l2w_point(p)
+    def w2l_direction(self, d: Direction|Vector) -> Vector:
+        return self.frame.w2l_direction(d)
+    def l2w_direction(self, d: Direction|Vector) -> Vector:
+        return self.frame.l2w_direction(d)
 
     def polygon_intersects(self, points: List[Point]):
         return abs(sum(self.side(p) for p in points)) != len(points)
@@ -786,6 +807,10 @@ class Plane(Entity3D):
         if s0 == s1: return None        # points on same side
         # points on opposite sides of plane, might be parallel to plane...
         return self.line_intersection(p0, p1)
+
+    def bme_crosses(self, bme):
+        bmv0, bmv1 = bme.verts
+        return self.edge_crosses((bmv0.co, bmv1.co))
 
     def edge_crosses(self, points):
         p0, p1 = points
@@ -883,6 +908,9 @@ class Frame:
     def _mults(self, v):
         return self.x * v.x + self.y * v.y + self.z * v.z
 
+    def clone(self):
+        return Frame(o=self.o, x=self.x, y=self.y, z=self.z)
+
     def l2w_typed(self, data):
         ''' dispatched conversion '''
         t = type(data)
@@ -899,10 +927,10 @@ class Frame:
         )
         return self.fn_w2l_typed[t](data)
 
-    def w2l_point(self, p: Point) -> Point:
+    def w2l_point(self, p: Point|Vector) -> Point|Vector:
         return Point(self._dots(p - self.o))
 
-    def l2w_point(self, p: Point) -> Point:
+    def l2w_point(self, p: Point|Vector) -> Point|Vector:
         return Point(self.o + self._mults(p))
 
     def w2l_vector(self, v: Vector) -> Vec:
@@ -937,11 +965,21 @@ class Frame:
         z = self.l2w_direction(f.z)
         return Frame(o=o, x=x, y=y, z=z)
 
+    def rotate_about_x(self, radians: float):
+        c, s = cos(radians), sin(radians)
+        y, z = self.y, self.z
+        self.y = y * c - z * s
+        self.z = y * s + z * c
+    def rotate_about_y(self, radians: float):
+        c, s = cos(radians), sin(radians)
+        x, z = self.x, self.z
+        self.x = x * c + z * s
+        self.z = -x * s + z * c
     def rotate_about_z(self, radians: float):
         c, s = cos(radians), sin(radians)
         x, y = self.x, self.y
-        self.x = x * c + y * s
-        self.y = -x * s + y * c
+        self.x = x * c - y * s
+        self.y = x * s + y * c
 
 
 class XForm:
@@ -1750,7 +1788,7 @@ def has_inverse(mat):
     if smat not in d:
         if len(d) > 1000: d.clear()
         try:
-            _ = mat.inverted()
+            _ = mat.inverted_safe()
             d[smat] = True
         except:
             d[smat] = False
@@ -2000,7 +2038,10 @@ def segment2D_intersection(a0, a1, b0, b1):
     return p
 
 
-def clamp(v, min_v, max_v):
+def clamp(v : float, min_v : float, max_v : float) -> float:
+    return max(min_v, min(max_v, v))
+
+def clamp_int(v : int, min_v : int, max_v : int) -> int:
     return max(min_v, min(max_v, v))
 
 
@@ -2011,7 +2052,7 @@ def mid(v0, v1, v2):
     return v1
 
 
-def intersection2d_line_line(p0, p1, p2, p3):
+def intersection2d_line_line(p0:Vector, p1:Vector, p2:Vector, p3:Vector) -> Vector|None:
     # https://en.wikipedia.org/wiki/Line%E2%80%93line_intersection
     x0,y0 = p0
     x1,y1 = p1
@@ -2021,7 +2062,7 @@ def intersection2d_line_line(p0, p1, p2, p3):
     td = (x0 - x1) * (y2 - y3) - (y0 - y1) * (x2 - x3)
     if td == 0: return None
     t = tn / td
-    return (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
+    return Vector((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
 
 
 def closest2d_point_line(pt:Point2D, p0:Point2D, p1:Point2D):
@@ -2033,22 +2074,86 @@ def closest2d_point_line(pt:Point2D, p0:Point2D, p1:Point2D):
 def closest2d_point_segment(pt:Point2D, p0:Point2D, p1:Point2D):
     dv = Vec2D(p1 - p0)
     ld = dv.length
-    if abs(ld) <= 0.00001: return p0
+    if abs(ld) <= 1e-8: return p0
     dd = dv / ld
     v = Vec2D(pt - p0)
     p = Point2D(p0 + dd * clamp(dd.dot(v), 0, ld))
     p.freeze()
     return p
 
-def closest_point_segment(pt:Point, p0:Point, p1:Point):
+def closest_point_segment(pt:Point, p0:Point, p1:Point, *, clamp_ratio=0):
     dv = Vec(p1 - p0)
     ld = dv.length
-    if abs(ld) <= 0.00001: return p0
+    if abs(ld) <= 1e-8: return p0
     dd = dv / ld
     v = Vec(pt - p0)
-    p = Point(p0 + dd * clamp(dd.dot(v), 0, ld))
+    p = Point(p0 + dd * clamp(dd.dot(v), clamp_ratio, ld * (1-clamp_ratio)))
     p.freeze()
     return p
+
+# https://zalo.github.io/blog/closest-point-between-segments/
+def constrain_point_segment(pt, a, b):
+    vab = b - a
+    t = vab.dot(pt - a) / vab.dot(vab)
+    return a + (b - a) * clamp(t, 0, 1)
+def closest_points_segments(a0, a1, b0, b1):
+    vb01 = b1 - b0
+    l2vb01 = vb01.dot(vb01)
+    if l2vb01 == 0:
+        apt = closest_point_segment(b0, a0, a1)
+        return (apt, b0)
+    a0p = a0 - vb01 * (vb01.dot(a0-b0) / l2vb01)
+    a1p = a1 - vb01 * (vb01.dot(a1-b0) / l2vb01)
+    va01p = a1p - a0p
+    t = va01p.dot(b0 - a0p) / va01p.dot(va01p)
+    if a0p == a1p: t = 0
+    atob = a0 + (a1 - b0) * clamp(t, 0, 1)
+    btoa = constrain_point_segment(atob, b0, b1)
+    atob = constrain_point_segment(btoa, a0, a1)
+    return (atob, btoa)
+
+def sign(v : float) -> float:
+    if v > 0: return 1
+    if v < 0: return -1
+    return 0
+
+def sign_threshold(v : float, threshold : float) -> float:
+    return 0 if -threshold <= v <= threshold else sign(v)
+
+def all_combinations(things):
+    if not things: return
+    for i in range(1, len(things)+1):
+        yield from combinations(things, i)
+
+def point_inside_face_2d(pt:Vector|None, pts_face:list[Vector|None]) -> bool:
+    # assuming simple face (convex)
+    if not pt or not all(pts_face): return False
+    face_center = sum(pts_face, Vector((0,0))) / len(pts_face)
+    face_radius = max((pt_face - face_center).length_squared for pt_face in pts_face)
+    if (pt - face_center).length_squared > face_radius: return False
+    pt0 = pts_face[0]
+    return any(
+        intersect_point_tri_2d(pt, pt0, pt1, pt2)
+        for (pt1,pt2) in zip(pts_face[1:], pts_face[2:])
+    )
+
+def point_inside_face(pt : Vector, pts_face : list[Vector], *, radius_ratio:float=0.25) -> Vector | None:
+    # assuming simple face (convex)
+    face_center = sum(pts_face, Vector((0,0,0))) / len(pts_face)
+    face_radius_squared = max((pt_face - face_center).length_squared for pt_face in pts_face)
+    max_dist = face_radius_squared * radius_ratio * radius_ratio
+    pt0 = pts_face[0]
+    for (pt1, pt2) in zip(pts_face[1:], pts_face[2:]):
+        p = intersect_point_tri(pt, pt0, pt1, pt2)
+        if not p:
+            continue
+        if (p - pt).length_squared < max_dist:
+            return p
+    return None
+
+def points_of_bmface(bmf : BMFace) -> list[Vector]:
+    return [ bmv.co for bmv in bmf.verts ]
+
 
 
 if __name__ == '__main__':

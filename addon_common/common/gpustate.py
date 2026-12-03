@@ -27,9 +27,10 @@ Created by Jonathan Denning, Jonathan Williamson
 #######################################################################
 
 import os
+import platform
 import re
 import traceback
-from inspect import isroutine, signature, Parameter
+from inspect import isroutine
 from itertools import chain
 from contextlib import contextmanager
 
@@ -288,7 +289,7 @@ def shader_parse_string(string, *, includeVersion=True, constant_overrides=None,
             consts.append(line)
         elif re.match(r'#version ', sline):
             match mode:
-                case 'common': vertVersion = geoVersion = fragVersion = line, line, line
+                case 'common': vertVersion, geoVersion, fragVersion = line, line, line
                 case 'vert':   vertVersion = line
                 case 'geo':    geoVersion  = line
                 case 'frag':   fragVersion = line
@@ -328,7 +329,7 @@ def shader_parse_string(string, *, includeVersion=True, constant_overrides=None,
         uniforms,
         f_varyings,
         consts,
-        [get_srgb_shim(force=force_shim)],
+        [get_srgb_shim(force=force_shim) if platform.system() == 'Darwin' else ''],
         ['/////////////////////'],
         commonSource,
         fragSource,
@@ -360,7 +361,7 @@ def clean_shader_source(source):
     return source
 
 re_shader_var = re.compile(
-    r'((layout\((?P<layout>[^)]*)\))\s+)?'
+    r'((layout *\((?P<layout>[^)]*)\))\s+)?'
     r'((?P<qualifier>noperspective|flat|smooth)\s+)?'
     r'(?P<uio>uniform|in|out)\s+'
     r'(?P<type>[a-zA-Z0-9_]+)\s+'
@@ -614,8 +615,7 @@ def gpu_shader(name, vert_source, frag_source, *, defines=None):
                 shader_info.depth_write('ANY')
             if bpy.app.version < (3, 4, 0) or gpu.platform.backend_type_get() == 'OPENGL':
                 continue
-            if bpy.app.version >= (4, 5, 0):
-                continue
+            if bpy.app.version >= (4, 5, 0): continue
         shader_info.fragment_out(slot_output, glsl_to_gpu_type(out_var['type']), out_var['var'])
         slot_output += 1
 
@@ -627,7 +627,14 @@ def gpu_shader(name, vert_source, frag_source, *, defines=None):
     shader_info.vertex_source(vert_source)
     shader_info.fragment_source(frag_source)
 
-    shader = gpu.shader.create_from_info(shader_info)
+    try:
+        shader = gpu.shader.create_from_info(shader_info)
+    except Exception as e:
+        print(f'Caught Exception {e} while trying to create shader')
+        print(vert_source)
+        print(frag_source)
+        raise e
+
     UBOs.set_shader(shader)
     del shader_interface
     del shader_info
@@ -664,7 +671,7 @@ class FrameBuffer:
         self._tex_depth = gpu.types.GPUTexture((self._width, self._height), format='DEPTH_COMPONENT32F')
 
         self._framebuffer = gpu.types.GPUFrameBuffer(
-            color_slots=(self._tex_color, ),
+            color_slots={ 'texture': self._tex_color },
             depth_slot=self._tex_depth,
         )
 
@@ -897,32 +904,13 @@ def gpu_info():
     }
     cap = [(a, getattr(gpu.capabilities, a)) for a in dir(gpu.capabilities) if 'extensions' not in a]
     cap = [(a, fn) for (a, fn) in cap if isroutine(fn)]
-    def takes_no_required_args(fn):
-        try:
-            sig = signature(fn)
-        except (TypeError, ValueError):
-            return False
-        for param in sig.parameters.values():
-            if param.kind in (
-                Parameter.POSITIONAL_ONLY,
-                Parameter.POSITIONAL_OR_KEYWORD,
-                Parameter.KEYWORD_ONLY,
-            ):
-                if param.default is Parameter.empty:
-                    return False
-        return True
-    capabilities = {}
-    for (attr, fn) in cap:
-        if not takes_no_required_args(fn):
-            continue
-        try:
-            capabilities[attr] = fn()
-        except TypeError:
-            pass
+    capabilities = {
+        a: fn() for (a, fn) in cap
+    }
     return platform | capabilities
 
-if not bpy.app.background:
-    print(f'Addon Common: {gpu_info()}')
+# if not bpy.app.background:
+#     print(f'Addon Common: {gpu_info()}')
 
 
 ####################################

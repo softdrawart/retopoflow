@@ -1,9 +1,9 @@
 '''
-Copyright (C) 2023 CG Cookie
+Copyright (C) 2024 CG Cookie
 http://cgcookie.com
 hello@cgcookie.com
 
-Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
+Created by Jonathan Denning, Jonathan Lampel
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -19,260 +19,328 @@ Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 '''
 
-import random
+import blf
+import bmesh
+import bpy
+import gpu
+import os
+from bmesh.types import BMVert, BMEdge, BMFace
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Vector, Matrix
+from mathutils.bvhtree import BVHTree
 
-from mathutils.geometry import intersect_line_line_2d as intersect2d_segment_segment
+import math
+import time
+from typing import List
+from enum import Enum
 
-from ..rftool import RFTool
-from ..rfwidgets.rfwidget_default import RFWidget_Default_Factory
-from ..rfwidgets.rfwidget_hidden  import RFWidget_Hidden_Factory
-from ..rfmesh.rfmesh_wrapper import RFVert, RFEdge, RFFace
-
+from ..rftool_base import RFTool_Base
+from ..common.bmesh import get_bmesh_emesh, NearestBMVert
+from ..common.icons import get_path_to_blender_icon
+from ..common.operator import invoke_operator, execute_operator, RFOperator, RFRegisterClass, chain_rf_keymaps, wrap_property, poll_retopoflow
+from ..common.raycast import raycast_point_valid_sources
+from ..common.maths import view_forward_direction
+from ...addon_common.common import bmesh_ops as bmops
+from ...addon_common.common.blender_cursors import Cursors
+from ...addon_common.common.resetter import Resetter
+from ...addon_common.common.blender import get_path_from_addon_common, event_modifier_check
 from ...addon_common.common import gpustate
-from ...addon_common.common.drawing import (
-    CC_DRAW,
-    CC_2D_POINTS,
-    CC_2D_LINES, CC_2D_LINE_LOOP,
-    CC_2D_TRIANGLES, CC_2D_TRIANGLE_FAN,
-)
-from ...addon_common.common.profiler import profiler
-from ...addon_common.common.maths import Point, Point2D, Vec2D, Vec, Direction2D, intersection2d_line_line, closest2d_point_segment
-from ...addon_common.common.fsm import FSM
-from ...addon_common.common.globals import Globals
+from ...addon_common.common.colors import Color4
+from ...addon_common.common.maths import clamp
 from ...addon_common.common.utils import iter_pairs
-from ...addon_common.common.blender import tag_redraw_all
-from ...addon_common.common.drawing import DrawCallbacks
-from ...addon_common.common.boundvar import BoundBool, BoundInt, BoundFloat, BoundString
-from ...addon_common.common.timerhandler import CallGovernor
-from ...addon_common.common.debug import dprint
+
+from ..rfoperators.quickswitch import RFOperator_Relax_QuickSwitch, RFOperator_Tweak_QuickSwitch
+from ..rfoperators.transform import RFOperator_Translate
+from ..rfoperators.maximize_watcher import RFOperator_MaximizeWatcher
+from ..rfoperators.topo_rotate import RFOperator_TopoRotate
+from ..rfoperators.zipper import RFOperator_Zipper
+
+from ..rfpanels.mesh_cleanup_panel import draw_cleanup_panel
+from ..rfpanels.tweaking_panel import draw_tweaking_panel
+from ..rfpanels.general_panel import draw_general_panel
+from ..rfpanels.mirror_panel import draw_mirror_panel, draw_mirror_popover
+from ..rfpanels.help_panel import draw_help_panel
+from ..common.interface import draw_line_separator
+
+from ..preferences import RF_Prefs
+
+from .polypen_logic import PP_Logic
 
 
-from .polypen_insert import PolyPen_Insert
+class PolyPen_Insert_Modes:
+    insert_modes = [
+        # (identifier, name, description, icon, number)  or  (identifier, name, description, number)
+        # must have number?
+        # None is a separator
+        ("VERT-ONLY", "Vertex", "Insert vertices only",           1),
+        ("EDGE-ONLY", "Edge", "Insert edges only",                2),
+        ("TRI-ONLY",  "Triangle",  "Insert triangles only",       3),  # 'MESH_DATA'
+        ("TRI/QUAD",  "Tri/Quad",  "Insert triangles then quads", 0),
+        ("QUAD-ONLY", "Quad", "Insert quads only",                4),
+    ]
+    insert_mode = 0
+
+    @staticmethod
+    def generate_operators():
+        ops_insert = []
+        def gen_insert_mode(idname, label, value):
+            nonlocal ops_insert
+            mode_idname = f'polypen_setinsertmode_{idname.lower()}'
+            rf_idname = f'retopoflow.{mode_idname}'
+            rf_label = label
+            class RFTool_OT_PolyPen_SetInsertMode:
+                bl_idname = rf_idname
+                bl_label = rf_label
+                bl_description = f'Set PolyPen Insert Mode to {label}'
+                def execute(self, context):
+                    PolyPen_Insert_Modes.set_insert_mode(None, value)
+                    context.area.tag_redraw()
+                    return {'FINISHED'}
+            opname = f'RFTool_OT_PolyPen_SetInsertMode_{idname}'
+            op = type(opname, (RFTool_OT_PolyPen_SetInsertMode, RFRegisterClass, bpy.types.Operator), {})
+            ops_insert += [(rf_idname, rf_label)]
+
+        gen_insert_mode('VertOnly', 'Vert-Only', 1)
+        gen_insert_mode('EdgeOnly', 'Edge-Only', 2)
+        gen_insert_mode('TriOnly',  'Tri-Only',  3)
+        gen_insert_mode('TriQuad',  'Tri/Quad',  0)
+        gen_insert_mode('QuadOnly', 'Quad-Only', 4)
+
+    @staticmethod
+    def get_insert_mode(self): return PolyPen_Insert_Modes.insert_mode
+    @staticmethod
+    def set_insert_mode(self, v): PolyPen_Insert_Modes.insert_mode = v
+
+class PolyPen_Quad_Stability:
+    quad_stability = 1
+
+    @staticmethod
+    def generate_operators():
+        ops_insert = []
+        def gen_quad_stability(idname, label, value):
+            nonlocal ops_insert
+            rf_idname = f'retopoflow.polypen_quad_stability_{idname.lower()}'
+            rf_label = label
+            class RFTool_OT_PolyPen_SetQuadStability:
+                bl_idname = rf_idname
+                bl_label = rf_label
+                bl_description = f'Set PolyPen Quad Stability to {label}'
+                def execute(self, context):
+                    PolyPen_Quad_Stability.set_quad_stability(None, float(label))
+                    context.area.tag_redraw()
+                    return {'FINISHED'}
+            opname = f'RFTool_OT_PolyPen_SetQuadStability_{idname}'
+            op = type(opname, (RFTool_OT_PolyPen_SetQuadStability, RFRegisterClass, bpy.types.Operator), {})
+            ops_insert += [(rf_idname, rf_label)]
+
+        gen_quad_stability('quarter',  '0.25',  0)
+        gen_quad_stability('half', '0.5', 1)
+        gen_quad_stability('threequarters', '0.75', 2)
+        gen_quad_stability('full',  '1',  3)
+
+    @staticmethod
+    def get_quad_stability(self): return PolyPen_Quad_Stability.quad_stability
+    @staticmethod
+    def set_quad_stability(self, v): PolyPen_Quad_Stability.quad_stability = v
 
 
-from ...config.options import options, themes
+# TODO: DO NOT CALL THIS HERE!  SHOULD ONLY GET CALLED ONCE
+#       COULD POTENTIALLY CREATE MULTIPLE OPERATORS WITH SAME NAME
+PolyPen_Insert_Modes.generate_operators()
+PolyPen_Quad_Stability.generate_operators()
 
 
-class PolyPen(RFTool, PolyPen_Insert):
-    name        = 'PolyPen'
-    description = 'Create complex topology on vertex-by-vertex basis'
-    icon        = 'polypen-icon.png'
-    help        = 'polypen.md'
-    shortcut    = 'polypen tool'
-    statusbar   = '{{insert}} Insert'
-    ui_config   = 'polypen_options.html'
+class RFOperator_PolyPen(RFOperator):
+    bl_idname = "retopoflow.polypen"
+    bl_label = 'PolyPen'
+    bl_description = 'Create complex topology on vertex-by-vertex basis'
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "TOOLS"
+    bl_options = set()
 
-    RFWidget_Default   = RFWidget_Default_Factory.create()
-    RFWidget_Crosshair = RFWidget_Default_Factory.create(cursor='CROSSHAIR')
-    RFWidget_Move      = RFWidget_Default_Factory.create(cursor='HAND')
-    RFWidget_Knife     = RFWidget_Default_Factory.create(cursor='KNIFE')
-    RFWidget_Hidden    = RFWidget_Hidden_Factory.create()
+    rf_keymaps = [
+        (bl_idname, {'type': 'LEFT_CTRL', 'value': 'PRESS'}, {'km_context': 'init', 'km_label': ' Start PolyPen'}),
+        (bl_idname, {'type': 'RIGHT_CTRL', 'value': 'PRESS'}, None),
+        # below is needed to handle case when CTRL is pressed when mouse is initially outside area
+        (bl_idname, {'type': 'MOUSEMOVE', 'value': 'ANY', 'ctrl': True}, None),
+    ]
+    rf_status = {
+        'ready': ('LMB: Insert', ),
+    }
 
-    @RFTool.on_init
-    def init(self):
-        self.rfwidgets = {
-            'default': self.RFWidget_Default(self),
-            'insert':  self.RFWidget_Crosshair(self),
-            'hover':   self.RFWidget_Move(self),
-            'knife':   self.RFWidget_Knife(self),
-            'hidden':  self.RFWidget_Hidden(self),
-        }
-        self.rfwidget = None
-        self.next_state = 'unset'
-        self.nearest_vert, self.nearest_edge, self.nearest_face, self.nearest_geom = None, None, None, None
-        self.vis_verts, self.vis_edges, self.vis_faces = [], [], []
-        self.update_selection()
-        self._var_merge_dist  = BoundFloat( '''options['polypen merge dist'] ''')
-        self._var_automerge   = BoundBool(  '''options['polypen automerge']  ''')
-        self._var_insert_mode = BoundString('''options['polypen insert mode']''')
+    insert_mode: wrap_property(
+        PolyPen_Insert_Modes, 'insert_mode', 'enum',
+        name='Insert Mode',
+        description='Insertion mode for PolyPen',
+        items=PolyPen_Insert_Modes.insert_modes,
+        default="TRI/QUAD",
+    )
+    quad_stability: wrap_property(
+        PolyPen_Quad_Stability, 'quad_stability', 'float',
+        name='Quad Stability',
+        description='Stability of parallel edges',
+        min=0.00,
+        max=1.00,
+        default=1.00,
+    )
+    quad_preserve: bpy.props.BoolProperty(
+        name='Knife Junctions',
+        description='Insert junctions automatically when knifing across adjacent edges in quads',
+        default=True,
+    )
+    constrain_edge_vert: bpy.props.BoolProperty(
+        name='Constrain',
+        description='Snaps new verts knifed into an edge to that edge',
+        default=True,
+    )
+    use_loop_cuts: bpy.props.BoolProperty(
+        name = 'Loop Cuts',
+        description = "Allow PolyPen's knife to follow along quad loops",
+        default = True,
+    )
+    select_loops: bpy.props.BoolProperty(
+        name = 'Tweak Loops',
+        description = 'Select and transform loops while tweaking edges with the mouse',
+        default = False
+    )
 
-    def _fsm_in_main(self):
-        # needed so main actions using Ctrl (ex: undo, redo, save) can still work
-        return self._fsm.state in {'main', 'previs insert'}
+    @classmethod
+    def can_start(cls, context):
+        return not cls.is_running()
 
-    def update_insert_mode(self):
-        mode = options['polypen insert mode']
-        self.ui_options_label.innerText = f'PolyPen: {mode}'
-        self.ui_insert_modes.dirty(cause='insert mode change', children=True)
+    def init(self, context, event):
+        # print(f'STARTING POLYPEN')
+        self.set_statusbar_override(self.rf_status['ready'])
+        print(f'POLYPEN INIT {self.km_context=}')
+        self.logic = PP_Logic(context, event)
+        self.tickle(context)
+        self.done = False
+        self.shift_held = False
 
-    @RFTool.on_ui_setup
-    def ui(self):
-        ui_options = self.document.body.getElementById('polypen-options')
-        self.ui_options_label = ui_options.getElementById('polypen-summary-label')
-        self.ui_insert_modes  = ui_options.getElementById('polypen-insert-modes')
-        self.update_insert_mode()
+    def reset(self):
+        self.logic.reset()
+
+    def update(self, context, event):
+        if self.shift_held != event.shift:
+            self.shift_held = event.shift
+            context.area.tag_redraw()
+        if not event.ctrl:
+            self.done = True
+        if self.done:
+            if not self.is_active():
+                # wait until we're active (could happen when transforming)
+                return {'PASS_THROUGH'}
+            self.logic.cleanup()
+            self.set_statusbar_override(None)
+            return {'FINISHED'}
+
+        self.logic.update(context, event, self.insert_mode, self.quad_stability, self.quad_preserve, self.constrain_edge_vert, self.use_loop_cuts)
+        # print(f'PolyPen update: "{self.logic.state.name}"')
+
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and event_modifier_check(event, ctrl=True, shift=False, alt=False, oskey=False):
+            # print(f'PolyPen commit: "{self.logic.state.name}"')
+            self.logic.commit(context, event)
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'MOUSEMOVE':
+            context.area.tag_redraw()
+
+        return {'PASS_THROUGH'} # allow other operators, such as UNDO!!!
+
+    def draw_postpixel(self, context):
+        if not self.RFCore.is_current_area(context): return
+        if self.shift_held: return
+        self.logic.draw(context)
 
 
-    @RFTool.on_reset
-    @RFTool.on_target_change
-    @FSM.onlyinstate('main')
-    def update_selection(self):
-        self.sel_verts, self.sel_edges, self.sel_faces = self.rfcontext.get_selected_geom()
+@execute_operator('switch_to_polypen', 'RetopoFlow: Switch to PolyPen', fn_poll=poll_retopoflow)
+def switch_rftool(context):
+    RFTool_PolyPen.activate_tool(context)
 
-    @RFTool.on_events('reset', 'target change', 'view change', 'mouse move')
-    @RFTool.not_while_navigating
-    @FSM.onlyinstate('main')
-    def update_nearest(self):
-        self.nearest_vert,_ = self.rfcontext.accel_nearest2D_vert(max_dist=options['polypen merge dist'], selected_only=True)
-        self.nearest_edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['polypen merge dist'], selected_only=True)
-        self.nearest_face,_ = self.rfcontext.accel_nearest2D_face(max_dist=options['polypen merge dist'], selected_only=True)
-        self.nearest_geom = self.nearest_vert or self.nearest_edge or self.nearest_face
 
-    @FSM.on_state('main', 'enter')
-    def main_enter(self):
-        self.update_selection()
-        self.update_nearest()
+class RFTool_PolyPen(RFTool_Base):
+    bl_idname = "retopoflow.polypen"
+    bl_label = "PolyPen"
+    bl_description = "Create complex topology on vertex-by-vertex basis"
+    bl_icon = get_path_to_blender_icon('polypen')
+    bl_widget = None
+    bl_operator = 'retopoflow.polypen'
 
-    @FSM.on_state('main')
-    def main(self):
-        if self.actions.using_onlymods('insert'):
-            return 'previs insert'
+    props = None  # needed to reset properties
 
-        if self.nearest_geom and self.nearest_geom.select:
-            self.set_widget('hover')
+    bl_keymap = chain_rf_keymaps(
+        RFOperator_PolyPen,
+        RFOperator_MaximizeWatcher,
+        RFOperator_Translate,
+        RFOperator_Relax_QuickSwitch,
+        RFOperator_Tweak_QuickSwitch,
+        RFOperator_TopoRotate,
+        RFOperator_Zipper,
+    )
+
+    def draw_settings(context, layout, tool):
+        prefs = RF_Prefs.get_prefs(context)
+        props_polypen = tool.operator_properties(RFOperator_PolyPen.bl_idname)
+        RFTool_PolyPen.props = props_polypen
+
+        if context.region.type == 'TOOL_HEADER':
+            layout.prop(props_polypen, 'insert_mode', text='Insert')
+            if props_polypen.insert_mode == 'QUAD-ONLY':
+                layout.prop(props_polypen, 'quad_stability', slider=True)
+            layout.separator()
+            row = layout.row(align=True)
+            row.label(text='Knife:')
+            row.separator()
+            row.prop(props_polypen, 'constrain_edge_vert', text='Constrain')
+            row.prop(props_polypen, 'use_loop_cuts', text='Loop Cuts')
+            if props_polypen.insert_mode in ('TRI/QUAD', 'QUAD-ONLY'):
+                row.prop(props_polypen, 'quad_preserve', text='Junctions')
+            draw_line_separator(layout)
+            row = layout.row(align=True)
+            row.prop(props_polypen, 'select_loops', text='Loops', toggle=True)
+            row.popover('RF_PT_TweakCommon')
+            row = layout.row(align=True)
+            row.popover('RF_PT_MeshCleanup', text='Clean Up')
+            row.operator("retopoflow.meshcleanup", text='', icon='PLAY').affect_all=False
+            draw_mirror_popover(context, layout)
+            if prefs.expand_offset:
+                layout.prop(context.scene.retopoflow, 'retopo_offset', text='Overlay Offset')
+            layout.popover('RF_PT_General', text='', icon='OPTIONS')
+            layout.popover('RF_PT_Help', text='', icon='INFO_LARGE' if bpy.app.version >= (4,3,0) else 'INFO')
+
         else:
-            self.set_widget('default')
+            header, panel = layout.panel(idname='polypen_insert_panel', default_closed=False)
+            header.label(text="Insert")
+            if panel:
+                panel.prop(props_polypen, 'insert_mode', text='Method')
+                if props_polypen.insert_mode == 'QUAD-ONLY':
+                    panel.prop(props_polypen, 'quad_stability', slider=True)
+                col = panel.column(align=True)
+                col.row(heading='Knife').prop(props_polypen, 'constrain_edge_vert', text='Constrain')
+                col.prop(props_polypen, 'use_loop_cuts', text='Loop Cuts')
+                if props_polypen.insert_mode in ('TRI/QUAD', 'QUAD-ONLY'):
+                    col.prop(props_polypen, 'quad_preserve', text='Junctions')
+            draw_tweaking_panel(context, layout)
+            draw_cleanup_panel(context, layout)
+            draw_mirror_panel(context, layout)
+            draw_general_panel(context, layout)
+            draw_help_panel(context, layout)
 
-        if self.handle_inactive_passthrough(): return
+    @classmethod
+    def activate(cls, context):
+        # TODO: some of the following might not be needed since we are creating our
+        #       own transform operators
+        prefs = RF_Prefs.get_prefs(context)
+        cls.resetter = Resetter("PolyPen")
+        if prefs.setup_automerge:
+            cls.resetter['context.tool_settings.use_mesh_automerge'] = True
+        if prefs.setup_snapping:
+            # cls.resetter['context.tool_settings.snap_elements_base'] = {'VERTEX'}
+            cls.resetter.store('context.tool_settings.snap_elements_base')
+            cls.resetter['context.tool_settings.snap_elements_individual'] = {'FACE_NEAREST'}
+        if prefs.setup_selection_mode:
+            cls.resetter['context.tool_settings.mesh_select_mode'] = [True, True, False]
 
-        if self.actions.pressed('pie menu alt0'):
-            def callback(option):
-                if not option: return
-                options['polypen insert mode'] = option
-                self.update_insert_mode()
-            self.rfcontext.show_pie_menu([
-                'Tri/Quad',
-                'Quad-Only',
-                'Tri-Only',
-                'Edge-Only',
-            ], callback, highlighted=options['polypen insert mode'])
-            return
-
-        if self.nearest_geom and self.nearest_geom.select and self.actions.pressed('action'):
-            self.rfcontext.undo_push('grab')
-            self.prep_move(
-                action_confirm=lambda: self.actions.released('action', ignoremods=True),
-            )
-            return 'move after select'
-
-        if self.actions.pressed('grab'):
-            self.rfcontext.undo_push('move grabbed')
-            self.prep_move(
-                action_confirm=lambda: self.actions.pressed({'confirm', 'confirm drag'}),
-            )
-            return 'move'
-
-        if self.actions.pressed({'select path add'}):
-            return self.rfcontext.select_path(
-                {'edge', 'face'},
-                kwargs_select={'supparts': False},
-            )
-
-        if self.actions.pressed({'select paint', 'select paint add'}, unpress=False):
-            sel_only = self.actions.pressed('select paint')
-            self.actions.unpress()
-            return self.rfcontext.setup_smart_selection_painting(
-                {'vert','edge','face'},
-                use_select_tool=True,
-                selecting=not sel_only,
-                deselect_all=sel_only,
-                kwargs_select={'supparts': False},
-                kwargs_deselect={'subparts': False},
-            )
-
-        if self.actions.pressed({'select single', 'select single add'}, unpress=False):
-            sel_only = self.actions.pressed('select single')
-            self.actions.unpress()
-            bmv,_ = self.rfcontext.accel_nearest2D_vert(max_dist=options['select dist'])
-            bme,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['select dist'])
-            bmf,_ = self.rfcontext.accel_nearest2D_face(max_dist=options['select dist'])
-            sel = bmv or bme or bmf
-            if not sel_only and not sel: return
-            self.rfcontext.undo_push('select')
-            if sel_only: self.rfcontext.deselect_all()
-            if not sel: return
-            if sel.select: self.rfcontext.deselect(sel, subparts=False)
-            else:          self.rfcontext.select(sel, supparts=False, only=sel_only)
-            return
-
-
-    @FSM.on_state('move after select')
-    def modal_move_after_select(self):
-        if self.actions.released('action'):
-            return 'main'
-
-        if (self.actions.mouse - self.mousedown).length >= self.rfcontext.drawing.scale(options['move dist']):
-            self.rfcontext.undo_push('move after select')
-            return 'move'
-
-    def prep_move(self, *, bmverts=None, action_confirm=None, action_cancel=None, defer_recomputing=True):
-        Point_to_Point2D = self.rfcontext.Point_to_Point2D
-        self.bmverts = [bmv for bmv in bmverts if bmv and bmv.is_valid] if bmverts is not None else self.rfcontext.get_selected_verts()
-        self.bmverts_xys = [
-            (bmv, xy)
-            for bmv in self.bmverts
-            if bmv and bmv.is_valid and (xy := Point_to_Point2D(bmv.co)) is not None
-        ]
-        self.move_actions = {
-            'confirm': action_confirm or (lambda: self.actions.pressed('confirm')),
-            'cancel':  action_cancel  or (lambda: self.actions.pressed('cancel')),
-        }
-        self.mousedown = self.actions.mouse
-        self.last_delta = None
-        self.defer_recomputing = defer_recomputing
-
-    @FSM.on_state('move', 'enter')
-    def move_enter(self):
-        self.move_vis_accel = self.rfcontext.get_accel_visible(selected_only=False)
-        # if not self.move_done_released and options['hide cursor on tweak']: self.set_widget('hidden')
-        if options['hide cursor on tweak']: self.set_widget('hidden')
-        self.rfcontext.split_target_visualization_selected()
-        self.rfcontext.fast_update_timer.start()
-        self.rfcontext.set_accel_defer(True)
-        self.last_delta = None
-
-    @FSM.on_state('move')
-    def modal_move(self):
-        if self.move_actions['confirm']():
-            self.defer_recomputing = False
-            if options['polypen automerge']:
-                self.rfcontext.merge_verts_by_dist(self.bmverts, options['polypen merge dist'])
-            return 'main'
-
-        if self.move_actions['cancel']():
-            self.defer_recomputing = False
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-    @RFTool.on_mouse_move
-    @RFTool.once_per_frame
-    @FSM.onlyinstate('move')
-    def modal_move_update(self):
-        delta = Vec2D(self.actions.mouse - self.mousedown)
-        if delta == self.last_delta: return
-        self.last_delta = delta
-        set2D_vert = self.rfcontext.set2D_vert
-
-        for bmv,xy in self.bmverts_xys:
-            if not xy: continue
-            xy_updated = xy + delta
-            # check if xy_updated is "close" to any visible verts (in image plane)
-            # if so, snap xy_updated to vert position (in image plane)
-            if options['polypen automerge']:
-                bmv1,_ = self.rfcontext.accel_nearest2D_vert(point=xy_updated, vis_accel=self.move_vis_accel, max_dist=options['polypen merge dist'])
-                if bmv1:
-                    xy_updated = self.rfcontext.Point_to_Point2D(bmv1.co)
-            set2D_vert(bmv, xy_updated)
-
-        self.rfcontext.update_verts_faces(self.bmverts)
-        self.rfcontext.dirty()
-        tag_redraw_all('polypen mouse move')
-
-    @FSM.on_state('move', 'exit')
-    def move_exit(self):
-        self.rfcontext.fast_update_timer.stop()
-        self.rfcontext.set_accel_defer(False)
-        self.rfcontext.clear_split_target_visualization()
-
-
-
+    @classmethod
+    def deactivate(cls, context):
+        cls.resetter.reset()

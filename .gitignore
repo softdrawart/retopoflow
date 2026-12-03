@@ -1,14 +1,8 @@
-# VSCode specific
-.vscode/
-
-# Cython specific
-retopoflow/cy/*.html
-retopoflow/cy/*.cpp
-retopoflow/cy/*.c
-retopoflow/cy/_tests/
-
 # do not include the CG Cookie built indicator file
 .cgcookie
+
+# IDE specific
+.vscode/
 
 
 # Byte-compiled / optimized / DLL files
@@ -17,10 +11,6 @@ __pycache__/
 
 # C extensions
 *.so
-
-# But include our specific Cython compiled files
-!retopoflow/cy/*.so
-!retopoflow/cy/*.pyd
 
 # Distribution / packaging
 .Python
@@ -65,7 +55,9 @@ coverage.xml
 
 # Sphinx documentation
 docs/_build/
-docs/_site/
+
+# Jekyll documentation
+_site/
 
 # PyBuilder
 target/
@@ -128,3 +120,9 @@ test-models
 tmp/
 test/
 issues/
+
+# blender backup files
+*.blend1
+*.blend2
+*.blend3
+*.blend4

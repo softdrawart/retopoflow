@@ -1,9 +1,9 @@
 '''
-Copyright (C) 2023 CG Cookie
+Copyright (C) 2024 CG Cookie
 http://cgcookie.com
 hello@cgcookie.com
 
-Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
+Created by Jonathan Denning, Jonathan Lampel
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -19,419 +19,590 @@ Created by Jonathan Denning, Jonathan Williamson, and Patrick Moore
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 '''
 
-import math
-import time
 import bpy
-from math import isnan
+from mathutils import Vector
+from bpy_extras.view3d_utils import location_3d_to_region_2d
 
-from contextlib import contextmanager
+from ..rfbrushes.stroke_brush import create_stroke_brush
+from ..rfoverlays.loopstrip_selection_overlay import create_loopstrip_selection_overlay
 
-from mathutils import Vector, Matrix
-from mathutils.geometry import intersect_point_tri_2d
-
-from ..rftool import RFTool
-from ..rfwidget import RFWidget
-from ..rfwidgets.rfwidget_default     import RFWidget_Default_Factory
-from ..rfwidgets.rfwidget_brushstroke import RFWidget_BrushStroke_Factory
-from ..rfwidgets.rfwidget_hidden      import RFWidget_Hidden_Factory
-
-from ...addon_common.common import gpustate
-from ...addon_common.common.debug import dprint
-from ...addon_common.common.fsm import FSM
-from ...addon_common.common.globals import Globals
-from ...addon_common.common.profiler import profiler
-from ...addon_common.common.maths import (
-    Point, Vec, Direction,
-    Point2D, Vec2D,
-    clamp, mid,
+from ..rftool_base import RFTool_Base
+from ..common.bmesh import get_bmesh_emesh, bme_midpoint, get_boundary_strips_cycles
+from ..common.drawing import Drawing
+from ..common.icons import get_path_to_blender_icon
+from ..common.raycast import raycast_point_valid_sources
+from ..common.operator import (
+    execute_operator,
+    RFOperator, RFOperator_Execute,
+    chain_rf_keymaps,
+    wrap_property, poll_retopoflow,
 )
-from ...addon_common.common.bezier import CubicBezierSpline, CubicBezier
-from ...addon_common.common.utils import iter_pairs, iter_running_sum, min_index, max_index, has_duplicates
-from ...addon_common.common.boundvar import BoundBool, BoundInt, BoundFloat
-from ...addon_common.common.drawing import DrawCallbacks
-from ...addon_common.common.timerhandler import StopwatchHandler
-from ...addon_common.terminal.term_printer import sprint
-from ...config.options import options, themes
+from ...addon_common.common import bmesh_ops as bmops
+from ...addon_common.common.blender import event_modifier_check
+from ...addon_common.common.blender_cursors import Cursors
+from ...addon_common.common.debug import debugger
+from ...addon_common.common.maths import clamp
+from ...addon_common.common.resetter import Resetter
+from ...addon_common.common.utils import iter_pairs
 
-from .strokes_insert import Strokes_Insert
-from .strokes_utils import (
-    process_stroke_filter, process_stroke_source,
-    find_edge_cycles,
-    find_edge_strips, get_strip_verts,
-    restroke, walk_to_corner,
+from .strokes_logic import Strokes_Logic
+
+from ..rfoperators.quickswitch import RFOperator_Relax_QuickSwitch, RFOperator_Tweak_QuickSwitch
+from ..rfoperators.transform import RFOperator_Translate
+from ..rfoperators.maximize_watcher import RFOperator_MaximizeWatcher
+from ..rfoperators.topo_rotate import RFOperator_TopoRotate
+
+from ..rfpanels.mesh_cleanup_panel import draw_cleanup_panel
+from ..rfpanels.tweaking_panel import draw_tweaking_panel
+from ..rfpanels.mirror_panel import draw_mirror_panel, draw_mirror_popover
+from ..rfpanels.general_panel import draw_general_panel
+from ..rfpanels.help_panel import draw_help_panel
+from ..common.interface import draw_line_separator
+
+from ..preferences import RF_Prefs
+
+from functools import wraps
+
+
+RFBrush_Strokes, RFOperator_StrokesBrush_Adjust = create_stroke_brush(
+    'strokes_brush',
+    'Strokes Brush',
+    radius=50,
+    smoothing=0.5,
 )
 
 
-class Strokes(RFTool, Strokes_Insert):
-    name        = 'Strokes'
-    description = 'Insert edge strips and extrude edges into a patch'
-    icon        = 'strokes-icon.png'
-    help        = 'strokes.md'
-    shortcut    = 'strokes tool'
-    statusbar   = '{{insert}} Insert edge strip and bridge\t{{increase count}} Increase segments\t{{decrease count}} Decrease segments'
-    ui_config   = 'strokes_options.html'
+class RFOperator_Stroke_Insert_Keymaps:
+    # used to collect redo shortcuts, which is filled in by redo_ fns below...
+    # note: cannot use RFOperator_Stroke_Insert.rf_keymaps, because RFOperator_Stroke_Insert
+    #       is not yet created!
+    rf_keymaps = []
 
-    RFWidget_Default     = RFWidget_Default_Factory.create()
-    RFWidget_Move        = RFWidget_Default_Factory.create(cursor='HAND')
-    RFWidget_Hidden      = RFWidget_Hidden_Factory.create()
-    RFWidget_BrushStroke = RFWidget_BrushStroke_Factory.create(
-        'Strokes stroke',
-        BoundInt('''options['strokes radius']''', min_value=1),
-        outer_border_color=themes['strokes'],
+class RFOperator_Stroke_Insert_Properties:
+    '''
+    bpy properties that are shared between insert operator and the modal operator
+    used to prevent duplicate code across both operators
+    '''
+
+    extrapolate_mode: bpy.props.EnumProperty(
+        name='T-Strip Extrapolation',
+        description='Controls how the new perpendicular edges are extrapolated from the selected edges when inserting T Strips',
+        items=[
+            ('FLAT',   'Flat',   'Extrudes in a straight line', 0),
+            ('FAN',    'Fan',    'Fans the extrusion to match the curve of selected geometry', 1),
+            ('FOLLOW', 'Follow', 'Rotates the inserted spans to follow the curve of the stroke', 2),
+        ],
+        default='FLAT',
     )
 
-    def _fsm_in_main(self):
-        # needed so main actions using Ctrl (ex: undo, redo, save) can still work
-        return self._fsm.state in {'main', 'previs insert'}
+    span_insert_mode: bpy.props.EnumProperty(
+        name='Span Count Method',
+        description='Controls the number of spans when inserting',
+        items=[
+            ('BRUSH',   'Brush Radius', 'Inserts spans the size of the brush', 0),
+            ('FIXED',   'Fixed',        'Inserts a fixed number of spans',     1),
+            ('AVERAGE', 'Average',      'Inserts spans based on average length of selected edges. If there are no selected edges it uses the brush radius', 2),
+        ],
+        default='AVERAGE',
+    )
+
+    cut_count: bpy.props.IntProperty(
+        name='Cut Count',
+        description='Number of vertices or loops to create in a new stroke',
+        default=8,
+        min=1,
+        soft_max=32,
+        max=256,
+    )
+
+    smooth_angle: bpy.props.FloatProperty(
+        name='Smooth Blending',
+        description='Factor for how much smoothing is applied to the interpolated loops when creating Equals Strips and I Strips. Zero is linear.',
+        default=1.0,
+        min=-0.5,
+        soft_min=0.0,
+        soft_max=1.0,
+        max=1.5,
+    )
+
+    smooth_density0: bpy.props.FloatProperty(
+        name='Start Spacing',
+        description='Spacing of the interpolated loops near the start of the stroke',
+        default=0.5,
+        min=0.0,
+        max=1.0,
+    )
+
+    smooth_density1: bpy.props.FloatProperty(
+        name='End Spacing',
+        description='Spacing of the interpolated loops near the end of the stroke',
+        default=0.5,
+        min=0.0,
+        max=1.0,
+    )
+
+    mirror_mode: bpy.props.EnumProperty(
+        name='Mirror Method',
+        description='Controls what should happen to stroke that crosses a mirror',
+        items=[
+            ('CLAMP',   'Clamp',   'Clamp stroke to mirror',          0),
+            ('REFLECT', 'Reflect', 'Reflect stroke based on mirror',  1),
+            ('TRIM',    'Trim',    'Trim stroke to mirror',           2),
+        ],
+        default='CLAMP',
+    )
+    mirror_correct: bpy.props.EnumProperty(
+        name='Mirror Correct Side',
+        description='Select how to determine correct side of mirror',
+        items=[
+            ('FIRST', 'Start', 'Start of stroke determines correct side of mirror', 0),
+            ('LAST',  'End',   'End of stroke determines correct side of mirror',   1),
+            ('MOST',  'Most',  'Side of mirror with majority of stroke is correct', 2),
+        ],
+        default='FIRST',
+    )
+
+class RFOperator_Stroke_Insert(
+        RFOperator_Stroke_Insert_Keymaps,
+        RFOperator_Stroke_Insert_Properties,
+        RFOperator_Execute,
+    ):
+    bl_idname = 'retopoflow.strokes_insert'
+    bl_label = 'Insert Stroke'
+    bl_description = 'Insert edge strips and extrude edges into a patch'
+    bl_options = { 'REGISTER', 'UNDO', 'INTERNAL' }
+
+    bridging_offset: bpy.props.IntProperty(
+        name='Bridging Offset',
+        description='Shift which edges the bridge is connected to',
+        default=0,
+    )
+
+    force_nonstripL: bpy.props.BoolProperty(
+        name='Force non-L-Strip',
+        description='Force T-Strip or Equals-Strip to be inserted rather than L-Strip',
+        default=False,
+    )
+
+    untwist_bridge: bpy.props.BoolProperty(
+        name='Untwist Bridge',
+        description='Swap which ends are bridged to untwist a bridge',
+        default=False,
+    )
+
+    is_cycle: bpy.props.BoolProperty(
+        name='Cyclic',
+        description='Force stroke to be cyclic or strip',
+        default=False,
+    )
+
+    logic = None
+
+    @staticmethod
+    def strokes_insert(context, radius, snap_distance, stroke3D, is_cycle, snapped_geo, snapped_mirror, span_insert_mode, cut_count, extrapolate_mode, smooth_angle, smooth_density0, smooth_density1, mirror_mode, mirror_correct):
+        stroke3D = [pt for pt in stroke3D if pt]
+        length3D = sum((p1-p0).length for (p0,p1) in iter_pairs(stroke3D, is_cycle))
+        if length3D == 0: return
+
+        RFOperator_Stroke_Insert.logic = Strokes_Logic(
+            context,
+            radius,
+            snap_distance,
+            stroke3D,
+            is_cycle,
+            snapped_geo,
+            snapped_mirror,
+            span_insert_mode,
+            cut_count,
+            extrapolate_mode,
+            smooth_angle,
+            smooth_density0,
+            smooth_density1,
+            mirror_mode,
+            mirror_correct,
+        )
+        RFOperator_Stroke_Insert.strokes_reinsert(context)
+
+    @staticmethod
+    def strokes_reinsert(context):
+        logic = RFOperator_Stroke_Insert.logic
+
+        bpy.ops.retopoflow.strokes_insert(
+            'INVOKE_DEFAULT', True,
+            extrapolate_mode=logic.extrapolate_mode,
+            cut_count=logic.fixed_span_count or 0,
+            bridging_offset=logic.bridging_offset,
+            smooth_angle=logic.smooth_angle,
+            smooth_density0=logic.smooth_density0,
+            smooth_density1=logic.smooth_density1,
+            force_nonstripL=logic.force_nonstripL,
+            untwist_bridge=logic.untwist_bridge,
+            is_cycle=logic.is_cycle,
+            mirror_mode=logic.mirror_mode,
+            mirror_correct=logic.mirror_correct,
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        logic = RFOperator_Stroke_Insert.logic
+
+        if logic.show_action:
+            split = layout.split(factor=0.4)
+            col = split.column()
+            col.alignment='RIGHT'
+            col.label(text='Inserted')
+            split.label(text=logic.show_action)
+
+        if logic.failure_message:
+            layout.label(text=logic.failure_message, icon='WARNING_LARGE')
+
+        if logic.show_count:
+            layout.prop(self, 'cut_count', text='Count')
+
+        if logic.show_extrapolate_mode:
+            layout.prop(self, 'extrapolate_mode')
+
+        if logic.show_bridging_offset:
+            layout.prop(self, 'bridging_offset', text='Shift')
+
+        if logic.show_smoothness:
+            layout.prop(self, 'smooth_angle', text='Smooth Blending')
+            col=layout.column(align=True)
+            col.prop(self, 'smooth_density0', text='Spacing Start')
+            col.prop(self, 'smooth_density1', text='End')
+
+        if logic.show_is_cycle:
+            layout.row(heading='Cyclic').prop(self, 'is_cycle', text='')
+
+        if logic.show_force_nonstripL:
+            layout.row(heading='Force').prop(self, 'force_nonstripL', text='Non-L-Strip')
+
+        if logic.show_untwist_bridge:
+            layout.row(heading='Untwist').prop(self, 'untwist_bridge', text='Bridge')
+
+        if logic.show_mirror_mode:
+            layout.prop(self, 'mirror_mode', text='Mirror Mode')
+        if logic.show_mirror_correct:
+            layout.prop(self, 'mirror_correct', text='Mirror Side')
+
+    def execute(self, context):
+        """
+        NOTE: execute should not be called directly!
+              call via strokes_insert or strokes_reinsert
+        """
+
+        logic = RFOperator_Stroke_Insert.logic
+
+        logic.extrapolate_mode = self.extrapolate_mode
+        logic.fixed_span_count = self.cut_count
+        logic.bridging_offset  = self.bridging_offset
+        logic.smooth_angle     = self.smooth_angle
+        logic.smooth_density0  = self.smooth_density0
+        logic.smooth_density1  = self.smooth_density1
+        logic.force_nonstripL  = self.force_nonstripL
+        logic.untwist_bridge   = self.untwist_bridge
+        logic.is_cycle         = self.is_cycle
+        logic.mirror_mode      = self.mirror_mode
+        logic.mirror_correct   = self.mirror_correct
+
+        try:
+            logic.update(context)
+        except Exception as e:
+            # TODO: revisit how this issue (#1376) is handled.
+            #       right now, the operator is simply cancelled, which could leave mesh in a weird state or remove
+            #       recently added stroke!
+            print(f'{type(self).__name__}.execute: Caught Exception {e}')
+            debugger.print_exception()
+            return {'CANCELLED'}
+
+        self.extrapolate_mode = logic.extrapolate_mode
+        self.bridging_offset  = logic.bridging_offset
+        self.smooth_angle     = logic.smooth_angle
+        self.smooth_density0  = logic.smooth_density0
+        self.smooth_density1  = logic.smooth_density1
+        self.force_nonstripL  = logic.force_nonstripL
+        self.untwist_bridge   = logic.untwist_bridge
+        self.is_cycle         = logic.is_cycle
+        self.mirror_mode      = logic.mirror_mode
+        self.mirror_correct   = logic.mirror_correct
+        if logic.show_count: self.cut_count = logic.fixed_span_count
+
+        return {'FINISHED'}
+
+    @staticmethod
+    def create_redo_operator(idname, description, keymap):
+        # add keymap to RFOperator_Stroke_Insert.rf_keymaps
+        # note: still creating RFOperator_Stroke_Insert, so using RFOperator_Stroke_Insert_Keymaps.rf_keymaps
+        RFOperator_Stroke_Insert_Keymaps.rf_keymaps.append( (f'retopoflow.{idname}', keymap, None) )
+        def wrapper(fn_action):
+            @execute_operator(idname, description, options={'INTERNAL'})
+            @wraps(fn_action)
+            def wrapped(context):
+                last_op = context.window_manager.operators[-1].name if context.window_manager.operators else None
+                if last_op != RFOperator_Stroke_Insert.bl_label: return
+                fn_action(context, RFOperator_Stroke_Insert.logic)
+                bpy.ops.ed.undo()
+                RFOperator_Stroke_Insert.strokes_reinsert(context)
+            return wrapped
+        return wrapper
+
+    @create_redo_operator('strokes_insert_spans_decreased', 'Reinsert stroke with decreased spans', {'type': 'WHEELDOWNMOUSE', 'value': 'PRESS', 'ctrl': 1})
+    def decrease_spans(context, logic):
+        if logic.cut_count is None: return
+        logic.fixed_span_count -= 1
+
+    @create_redo_operator('strokes_insert_spans_increased', 'Reinsert stroke with increased spans', {'type': 'WHEELUPMOUSE',   'value': 'PRESS', 'ctrl': 1})
+    def increase_spans(context, logic):
+        if logic.cut_count is None: return
+        logic.fixed_span_count += 1
+
+    @create_redo_operator('strokes_insert_shift_decreased', 'Reinsert stroke with shifted spans', {'type': 'WHEELDOWNMOUSE', 'value': 'PRESS', 'alt': 1})
+    def decrease_shift(context, logic):
+        logic.bridging_offset -= 1
+
+    @create_redo_operator('strokes_insert_shift_increased', 'Reinsert stroke with shifted spans', {'type': 'WHEELUPMOUSE',   'value': 'PRESS', 'alt': 1})
+    def increase_shift(context, logic):
+        logic.bridging_offset += 1
+
+    @create_redo_operator('strokes_insert_smooth_angle_decreased', 'Reinsert stroke with less smoothed angles', {'type': 'WHEELDOWNMOUSE', 'value': 'PRESS', 'shift': 1})
+    def decrease_smooth_angle(context, logic):
+        logic.smooth_angle -= 0.25
+
+    @create_redo_operator('strokes_insert_smooth_angle_increased', 'Reinsert stroke with more smoothed angles', {'type': 'WHEELUPMOUSE',   'value': 'PRESS', 'shift': 1})
+    def increase_smooth_angle(context, logic):
+        logic.smooth_angle += 0.25
 
 
-    @property
-    def cross_count(self):
-        return self.strip_crosses or 0
-    @cross_count.setter
-    def cross_count(self, v):
-        if self.strip_crosses == v: return
-        if self.replay is None: return
-        if self.strip_crosses is None: return
-        self.strip_crosses = v
-        if self.strip_crosses is not None: self.replay()
+class RFOperator_Strokes(RFOperator_Stroke_Insert_Properties, RFOperator):
+    bl_idname = 'retopoflow.strokes'
+    bl_label = 'Strokes'
+    bl_description = 'Insert edge strips and extrude edges into a patch'
+    # bl_space_type = 'VIEW_3D'
+    # bl_region_type = 'TOOLS'
+    bl_options = set()
 
-    @property
-    def loop_count(self):
-        return self.strip_loops or 0
-    @loop_count.setter
-    def loop_count(self, v):
-        if self.strip_loops == v: return
-        if self.replay is None: return
-        if self.strip_loops is None: return
-        self.strip_loops = v
-        if self.strip_loops is not None: self.replay()
+    loop_select_op = 'mesh.select_edge_loop_multi' if bpy.app.version >= (5, 1, 0) else 'mesh.loop_multi_select'
 
-    @RFTool.on_init
-    def init(self):
-        self.rfwidgets = {
-            'default': self.RFWidget_Default(self),
-            'brush':   self.RFWidget_BrushStroke(self),
-            'hover':   self.RFWidget_Move(self),
-            'hidden':  self.RFWidget_Hidden(self),
-        }
-        self.rfwidget = None
-        self.strip_crosses = None
-        self.strip_loops = None
-        self._var_fixed_span_count = BoundInt('''options['strokes span count']''', min_value=1, max_value=128)
-        self._var_cross_count = BoundInt('''self.cross_count''', min_value=1, max_value=500)
-        self._var_loop_count  = BoundInt('''self.loop_count''', min_value=1, max_value=500)
+    rf_keymaps = [
+        (bl_idname, {'type': 'LEFT_CTRL',  'value': 'PRESS'}, None),
+        (bl_idname, {'type': 'RIGHT_CTRL', 'value': 'PRESS'}, None),
 
+        (bl_idname, {'type': 'LEFTMOUSE', 'value': 'CLICK',        'ctrl': True}, {'km_context': ('init', 'ready'), 'km_label': 'Insert Strip'}),  # prevents object selection with Ctrl+LMB Click
+        (bl_idname, {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK', 'ctrl': True}, None),
 
-    def update_span_mode(self):
-        mode = options['strokes span insert mode']
-        self.ui_summary.innerText = f'Strokes: {mode}'
-        self.ui_insert.dirty(cause='insert mode change', children=True)
+        # below is needed to handle case when CTRL is pressed when mouse is initially outside area
+        (bl_idname, {'type': 'MOUSEMOVE', 'value': 'ANY', 'ctrl': True}, {'km_context': 'insert', 'km_label': 'Draw Stroke'}),
 
-    @RFTool.on_ui_setup
-    def ui(self):
-        ui_options = self.document.body.getElementById('strokes-options')
-        self.ui_summary = ui_options.getElementById('strokes-summary')
-        self.ui_insert = ui_options.getElementById('strokes-insert-modes')
-        self.ui_radius = ui_options.getElementById('strokes-radius')
-        def dirty_radius():
-            self.ui_radius.dirty(cause='radius changed')
-        self.rfwidgets['brush'].get_radius_boundvar().on_change(dirty_radius)
-        self.update_span_mode()
+        (loop_select_op, {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK'}, {'km_context': 'init', 'km_label': 'Select Strip'}),
+    ]
 
-    @RFTool.on_reset
+    rf_status = {
+        'ready': ('LMB: Insert', ),
+        'insert': ('RMB: Cancel', )
+    }
+
+    brush_radius: wrap_property(
+        RFBrush_Strokes, 'stroke_radius', 'int',
+        name='Radius',
+        description='Radius of the brush in Blender UI units before it gets projected onto the mesh',
+        min=1,
+        max=1000,
+        subtype='PIXEL',
+        default=50,
+    )
+    snap_radius: wrap_property(
+        RFBrush_Strokes, 'snap_distance', 'int',
+        name='Snap',
+        description='Distance for brush to snap to existing geometry',
+        min=5,
+        max=100,
+        subtype='PIXEL',
+        default=12,
+    )
+    stroke_smoothing: bpy.props.FloatProperty(
+        name='Stroke Smoothing',
+        description='Stroke smoothing factor.  Zero means no smoothing, and higher means more smoothing.',
+        get=lambda _: RFBrush_Strokes.get_stroke_smooth(),
+        set=lambda _,v: RFBrush_Strokes.set_stroke_smooth(v),
+        min=0.00,
+        max=1.0,
+        default=0.5,
+    )
+    select_loops: bpy.props.BoolProperty(
+        name = 'Tweak Loops',
+        description = 'Select and transform loops while tweaking edges with the mouse',
+        default = False
+    )
+
+    def init(self, context, event):
+        self.km_context = 'ready'
+        RFTool_Strokes.rf_brush.set_operator(self)
+        RFTool_Strokes.rf_brush.reset_nearest(context)
+        self.tickle(context)
+
+    def finish(self, context):
+        self.set_statusbar_override(None)
+        self.km_context = 'init'
+        RFTool_Strokes.rf_brush.set_operator(None)
+        RFTool_Strokes.rf_brush.reset_nearest(context)
+
     def reset(self):
-        self.replay = None
-        self.strip_crosses = None
-        self.strip_loops = None
-        self.strip_edges = False
-        self.just_created = False
-        self.defer_recomputing = False
-        self.hovering_sel_edge = None
-        self.connection_pre_last_mouse = None
-        self.connection_pre = None
-        self.connection_post = None
-        self.update_hover_edge()
-        self.update_ui()
+        RFTool_Strokes.rf_brush.reset()
 
-    def update_ui(self):
-        if self.replay is None:
-            self._var_cross_count.disabled = True
-            self._var_loop_count.disabled = True
+    def process_stroke(self, context, radius, snap_distance, stroke2D, stroke3D, is_cycle, snapped_geo, snapped_mirror):
+        RFOperator_Stroke_Insert.strokes_insert(
+            context,
+            radius,
+            snap_distance,
+            stroke3D,
+            is_cycle,
+            snapped_geo,
+            snapped_mirror,
+            self.span_insert_mode,
+            self.cut_count,
+            self.extrapolate_mode,
+            self.smooth_angle,
+            self.smooth_density0,
+            self.smooth_density1,
+            self.mirror_mode,
+            self.mirror_correct,
+        )
+
+    def update(self, context, event):
+        if event.value in {'CLICK', 'DOUBLE_CLICK'} and event_modifier_check(event, ctrl=True, shift=False, alt=False, oskey=False):
+            # prevents object selection with Ctrl+LMB Click
+            return {'RUNNING_MODAL'}
+
+        if RFTool_Strokes.rf_brush.is_stroking():
+            self.set_statusbar_override(self.rf_status['insert'])
+            if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}:
+                self.RFCore.handle_update(context, event)
+                return {'RUNNING_MODAL'}
         else:
-            self._var_cross_count.disabled = self.strip_crosses is None or self.strip_edges
-            self._var_loop_count.disabled = self.strip_loops is None
+            self.set_statusbar_override(None)
+            if not event.ctrl:
+                Cursors.restore()
+                self.tickle(context)
+                return {'FINISHED'}
 
-    @RFTool.on_target_change
-    def update_target(self):
-        if self.defer_recomputing: return
-        if not self.just_created: self.reset()
-        else: self.just_created = False
-
-    @RFTool.on_target_change
-    @RFTool.on_view_change
-    def update(self):
-        if self.defer_recomputing: return
-
-        self.update_ui()
-
-        self.edge_collections = []
-        edges = self.get_edges_for_extrude()
-        while edges:
-            current = set()
-            working = set([edges.pop()])
-            while working:
-                e = working.pop()
-                if e in current: continue
-                current.add(e)
-                edges.discard(e)
-                v0,v1 = e.verts
-                working |= {e for e in (v0.link_edges + v1.link_edges) if e in edges}
-            verts = {v for e in current for v in e.verts}
-            self.edge_collections.append({
-                'verts': verts,
-                'edges': current,
-                'center': Point.average(v.co for v in verts),
-            })
+        Cursors.set('CROSSHAIR')
+        return {'PASS_THROUGH'}  # TODO: see below
+        # TODO: allow only some operators to work but not all
+        #       however, need a way to not hardcode LEFTMOUSE!
+        return {'PASS_THROUGH'} if event.type in {'MOUSEMOVE', 'LEFTMOUSE'} else {'RUNNING_MODAL'}
 
 
-    @DrawCallbacks.on_draw('post2d')
-    def draw_postpixel_counts(self):
-        gpustate.blend('ALPHA')
-        point_to_point2d = self.rfcontext.Point_to_Point2D
-        text_draw2D = self.rfcontext.drawing.text_draw2D
-        self.rfcontext.drawing.set_font_size(12)
+RFOperator_Strokes_Overlay = create_loopstrip_selection_overlay(
+    'RFOperator_Strokes_Selection_Overlay',
+    'retopoflow.strokes',  # must match RFTool_base.bl_idname
+    'strokes_overlay',
+    'Strokes Selected Overlay',
+    True,
+)
 
-        for collection in self.edge_collections:
-            lv = len(collection['verts'])
-            le = len(collection['edges'])
-            c = collection['center']
-            xy = point_to_point2d(c)
-            if not xy: continue
-            xy.y += 10
-            t = f'V:{lv}, E:{le}'
-            if self.strip_crosses: t += f'\nSpan: {self.strip_crosses}'
-            if self.strip_loops:   t += f'\nLoop: {self.strip_loops}'
-            text_draw2D(t, xy, color=(1,1,0,1), dropshadow=(0,0,0,0.5))
+@execute_operator('switch_to_strokes', 'RetopoFlow: Switch to Strokes', fn_poll=poll_retopoflow)
+def switch_rftool(context):
+    RFTool_Strokes.activate_tool(context)
 
 
-    def filter_edge_selection(self, bme):
-        return bme.select or len(bme.link_faces) < 2
 
-    @RFTool.on_events('reset', 'target change', 'view change', 'mouse move')
-    @RFTool.once_per_frame
-    @FSM.onlyinstate('main')
-    def update_hover_edge(self):
-        if RFTool.defer_recomputing: return
-        self.hovering_sel_edge,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['action dist'], selected_only=True)
+class RFTool_Strokes(RFTool_Base):
+    bl_idname = "retopoflow.strokes"
+    bl_label = "Strokes"
+    bl_description = "Insert edge strips and extrude edges into a patch"
+    bl_icon = get_path_to_blender_icon('strokes')
+    bl_widget = None
+    bl_operator = 'retopoflow.strokes'
 
+    rf_brush = RFBrush_Strokes()
+    rf_overlay = RFOperator_Strokes_Overlay
 
-    @FSM.on_state('main', 'enter')
-    def modal_main_enter(self):
-        self.connection_post = None
-        self.update_hover_edge()
+    props = None  # needed to reset properties
 
-    @FSM.on_state('main')
-    def modal_main(self):
-        if self.actions.using_onlymods('insert'):
-            return 'previs insert'
+    bl_keymap = chain_rf_keymaps(
+        RFOperator_Strokes,
+        RFOperator_Stroke_Insert,
+        RFOperator_StrokesBrush_Adjust,
+        RFOperator_MaximizeWatcher,
+        RFOperator_Translate,
+        RFOperator_Relax_QuickSwitch,
+        RFOperator_Tweak_QuickSwitch,
+        RFOperator_TopoRotate,
+    )
 
-        if self.hovering_sel_edge:
-            self.set_widget('hover')
-        else:
-            self.set_widget('default')
+    def draw_settings(context, layout, tool):
+        prefs = RF_Prefs.get_prefs(context)
+        props_strokes = tool.operator_properties(RFOperator_Strokes.bl_idname)
+        RFTool_Strokes.props = props_strokes
 
-
-        if self.handle_inactive_passthrough(): return
-
-        if self.rfcontext.actions.pressed('pie menu alt0'):
-            def callback(option):
-                if not option: return
-                options['strokes span insert mode'] = option
-                self.update_span_mode()
-            self.rfcontext.show_pie_menu([
-                'Brush Size',
-                'Fixed',
-            ], callback, highlighted=options['strokes span insert mode'])
-            return
-
-        if self.hovering_sel_edge and self.actions.pressed('action'):
-            self.move_done_pressed = None
-            self.move_done_released = 'action'
-            self.move_cancelled = 'cancel'
-            return 'move'
-
-        if self.actions.pressed({'select path add'}):
-            return self.rfcontext.select_path(
-                {'edge'},
-                fn_filter_bmelem=self.filter_edge_selection,
-                kwargs_select={'supparts': False},
-            )
-
-        if self.actions.pressed({'select paint', 'select paint add'}, unpress=False):
-            sel_only = self.actions.pressed('select paint')
-            self.actions.unpress()
-            return self.rfcontext.setup_smart_selection_painting(
-                {'edge'},
-                use_select_tool=True,
-                selecting=not sel_only,
-                deselect_all=sel_only,
-                kwargs_select={'supparts': False},
-                kwargs_deselect={'subparts': False},
-            )
-
-        if self.actions.pressed({'select single', 'select single add'}, unpress=False):
-            sel_only = self.actions.pressed('select single')
-            self.actions.unpress()
-            bme,_ = self.rfcontext.accel_nearest2D_edge(max_dist=options['select dist'])
-            if not sel_only and not bme: return
-            self.rfcontext.undo_push('select')
-            if sel_only: self.rfcontext.deselect_all()
-            if not bme: return
-            if bme.select: self.rfcontext.deselect(bme, subparts=False)
-            else:          self.rfcontext.select(bme, supparts=False, only=sel_only)
-            return
-
-
-        if self.rfcontext.actions.pressed({'select smart', 'select smart add'}, unpress=False):
-            sel_only = self.rfcontext.actions.pressed('select smart')
-            self.rfcontext.actions.unpress()
-
-            self.rfcontext.undo_push('select smart')
-            selectable_edges = [e for e in self.rfcontext.visible_edges() if len(e.link_faces) < 2]
-            edge,_ = self.rfcontext.nearest2D_edge(edges=selectable_edges, max_dist=10)
-            if not edge: return
-            #self.rfcontext.select_inner_edge_loop(edge, supparts=False, only=sel_only)
-            self.rfcontext.select_edge_loop(edge, supparts=False, only=sel_only)
-
-        if self.rfcontext.actions.pressed('grab'):
-            self.move_done_pressed = 'confirm'
-            self.move_done_released = None
-            self.move_cancelled = 'cancel'
-            return 'move'
-
-        if self.rfcontext.actions.pressed('increase count') and self.replay:
-            # print('increase count')
-            if self.strip_crosses is not None and not self.strip_edges:
-                self.strip_crosses += 1
-                self.replay()
-            elif self.strip_loops is not None:
-                self.strip_loops += 1
-                self.replay()
-
-        if self.rfcontext.actions.pressed('decrease count') and self.replay:
-            # print('decrease count')
-            if self.strip_crosses is not None and self.strip_crosses > 1 and not self.strip_edges:
-                self.strip_crosses -= 1
-                self.replay()
-            elif self.strip_loops is not None and self.strip_loops > 1:
-                self.strip_loops -= 1
-                self.replay()
-
-    def mergeSnapped(self):
-        """ Merging colocated visible verts """
-
-        if not options['strokes automerge']: return
-
-        # TODO: remove colocated faces
-        if self.mousedown is None: return
-        delta = Vec2D(self.actions.mouse - self.mousedown)
-        set2D_vert = self.rfcontext.set2D_vert
-        update_verts = []
-        merge_dist = self.rfcontext.drawing.scale(options['strokes merge dist'])
-        for bmv,xy in self.bmverts:
-            if not xy: continue
-            xy_updated = xy + delta
-            for bmv1,xy1 in self.vis_bmverts:
-                if not xy1: continue
-                if bmv1 == bmv: continue
-                if not bmv1.is_valid: continue
-                d = (xy_updated - xy1).length
-                if (xy_updated - xy1).length > merge_dist:
-                    continue
-                bmv1.merge_robust(bmv)
-                self.rfcontext.select(bmv1)
-                update_verts += [bmv1]
-                break
-        if update_verts:
-            self.rfcontext.update_verts_faces(update_verts)
-            #self.set_next_state()
-
-    @FSM.on_state('move', 'enter')
-    def move_enter(self):
-        self.rfcontext.undo_push('move grabbed')
-
-        self.move_opts = {
-            'vis_accel': self.rfcontext.get_custom_vis_accel(
-                selection_only=False,
-                include_edges=False,
-                include_faces=False,
-                symmetry=False,
-            ),
-        }
-
-        sel_verts = self.rfcontext.get_selected_verts()
-        vis_accel = self.rfcontext.get_accel_visible()
-        vis_verts = self.rfcontext.accel_vis_verts
-        Point_to_Point2D = self.rfcontext.Point_to_Point2D
-
-        bmverts = [(bmv, Point_to_Point2D(bmv.co)) for bmv in sel_verts]
-        self.bmverts = [(bmv, co) for (bmv, co) in bmverts if co]
-        self.vis_bmverts = [(bmv, Point_to_Point2D(bmv.co)) for bmv in vis_verts if bmv.is_valid and bmv not in sel_verts]
-        self.mousedown = self.rfcontext.actions.mouse
-        self.defer_recomputing = True
-        self.rfcontext.split_target_visualization_selected()
-        self.rfcontext.set_accel_defer(True)
-        self._timer = self.actions.start_timer(120)
-
-        if options['hide cursor on tweak']: self.set_widget('hidden')
-
-    @FSM.on_state('move')
-    @RFTool.dirty_when_done
-    def move(self):
-        released = self.rfcontext.actions.released
-        if self.actions.pressed(self.move_done_pressed):
-            self.defer_recomputing = False
-            self.mergeSnapped()
-            return 'main'
-        if self.actions.released(self.move_done_released):
-            self.defer_recomputing = False
-            self.mergeSnapped()
-            return 'main'
-        if self.actions.pressed('cancel'):
-            self.defer_recomputing = False
-            self.actions.unuse(self.move_done_released, ignoremods=True, ignoremulti=True)
-            self.rfcontext.undo_cancel()
-            return 'main'
-
-        # only update verts on timer events and when mouse has moved
-        #if not self.rfcontext.actions.timer: return
-        #if self.actions.mouse_prev == self.actions.mouse: return
-        if not self.actions.mousemove_stop: return
-
-        delta = Vec2D(self.rfcontext.actions.mouse - self.mousedown)
-        set2D_vert = self.rfcontext.set2D_vert
-        for bmv,xy in self.bmverts:
-            xy_updated = xy + delta
-            # check if xy_updated is "close" to any visible verts (in image plane)
-            # if so, snap xy_updated to vert position (in image plane)
-            if options['polypen automerge']:
-                bmv1,d = self.rfcontext.accel_nearest2D_vert(point=xy_updated, vis_accel=self.move_opts['vis_accel'], max_dist=options['strokes merge dist'])
-                if bmv1 is None:
-                    set2D_vert(bmv, xy_updated)
-                    continue
-                xy1 = self.rfcontext.Point_to_Point2D(bmv1.co)
-                if not xy1:
-                    set2D_vert(bmv, xy_updated)
-                    continue
-                set2D_vert(bmv, xy1)
+        if context.region.type == 'TOOL_HEADER':
+            layout.label(text="Insert:")
+            row = layout.row(align=True)
+            row.prop(props_strokes, 'span_insert_mode', text='')
+            if props_strokes.span_insert_mode == 'FIXED':
+                row.prop(props_strokes, 'cut_count', text="")
             else:
-                set2D_vert(bmv, xy_updated)
-        self.rfcontext.update_verts_faces(v for v,_ in self.bmverts)
+                row.prop(props_strokes, 'brush_radius', text="")
+            # layout.label(text="Smooth Blending:")
+            layout.prop(props_strokes, 'snap_radius', text="Snap")
+            layout.prop(props_strokes, 'stroke_smoothing', text='Stabilize', slider=True)
+            layout.prop(props_strokes, 'smooth_angle', text='Blending', slider=True)
+            # layout.label(text="Spacing:")
+            # row = layout.row(align=True)
+            # row.prop(props_strokes, 'smooth_density0', text='', slider=True)
+            # row.prop(props_strokes, 'smooth_density1', text='', slider=True)
+            row = layout.row(heading='T-Strips:', align=False)
+            row.prop(props_strokes, 'extrapolate_mode', expand=True)
+            draw_line_separator(layout)
+            row = layout.row(align=True)
+            row.prop(props_strokes, 'select_loops', text='Loops', toggle=True)
+            row.popover('RF_PT_TweakCommon')
+            row = layout.row(align=True)
+            row.popover('RF_PT_MeshCleanup', text='Clean Up')
+            row.operator("retopoflow.meshcleanup", text='', icon='PLAY').affect_all=False
+            draw_mirror_popover(context, layout)
+            if prefs.expand_offset:
+                layout.prop(context.scene.retopoflow, 'retopo_offset', text='Overlay Offset')
+            layout.popover('RF_PT_General', text='', icon='OPTIONS')
+            layout.popover('RF_PT_Help', text='', icon='INFO_LARGE' if bpy.app.version >= (4,3,0) else 'INFO')
 
-    @FSM.on_state('move', 'exit')
-    def move_exit(self):
-        self._timer.done()
-        self.rfcontext.set_accel_defer(False)
-        self.rfcontext.clear_split_target_visualization()
+        else:
+            header, panel = layout.panel(idname='strokes_spans_panel', default_closed=False)
+            header.label(text="Insert")
+            if panel:
+                panel.prop(props_strokes, 'span_insert_mode', text='Method')
+                if props_strokes.span_insert_mode == 'FIXED':
+                    panel.prop(props_strokes, 'cut_count', text="Count")
+                else:
+                    panel.prop(props_strokes, 'brush_radius', text="Radius")
+                panel.prop(props_strokes, 'snap_radius', text="Snap")
+                panel.prop(props_strokes, 'stroke_smoothing', text='Stabilize', slider=True)
+                panel.prop(props_strokes, 'smooth_angle', text='Blending', slider=True)
+                col = panel.column(align=True)
+                col.prop(props_strokes, 'smooth_density0', text='Spacing Start', slider=True)
+                col.prop(props_strokes, 'smooth_density1', text='End', slider=True)
+                panel.prop(props_strokes, 'extrapolate_mode', text='T-Strips')
+            draw_tweaking_panel(context, layout)
+            draw_cleanup_panel(context, layout)
+            draw_mirror_panel(context, layout)
+            draw_general_panel(context, layout)
+            draw_help_panel(context, layout)
 
+    @classmethod
+    def activate(cls, context):
+        prefs = RF_Prefs.get_prefs(context)
+        cls.resetter = Resetter('Strokes')
+        if prefs.setup_automerge:
+            cls.resetter['context.tool_settings.use_mesh_automerge'] = True
+        if prefs.setup_snapping:
+            cls.resetter.store('context.tool_settings.snap_elements_base')
+            cls.resetter['context.tool_settings.snap_elements_individual'] = {'FACE_NEAREST'}
+        if prefs.setup_selection_mode:
+            cls.resetter['context.tool_settings.mesh_select_mode'] = [True, True, False]
+
+    @classmethod
+    def deactivate(cls, context):
+        cls.resetter.reset()
+        cls.rf_brush.stop()

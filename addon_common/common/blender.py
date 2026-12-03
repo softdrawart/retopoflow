@@ -35,6 +35,29 @@ from .blender_cursors import Cursors
 from ..terminal import term_printer
 
 
+
+def iter_all_view3d_areas(*, screen=None):
+    if screen:
+        yield from (a for a in screen.areas if a.type == 'VIEW_3D')
+        return
+
+    yield from (
+        a
+        for wm in bpy.data.window_managers.values()
+        for win in wm.windows
+        for a in win.screen.areas
+        if a.type == 'VIEW_3D'
+    )
+
+def iter_all_view3d_spaces():
+    yield from (
+        s
+        for a in iter_all_view3d_areas()
+        for s in a.spaces
+        if s.type == 'VIEW_3D'
+    )
+
+
 def get_view3d_area(context=None):
     # assuming: context.screen is correct, and a SINGLE VIEW_3D area!
     if not context: context = bpy.context
@@ -824,8 +847,9 @@ class ModifierWrapper_Mirror:
     normalize the mirror modifier API across 2.79 and 2.80
     '''
     @staticmethod
-    def create_new(obj: bpy.types.Object):
-        mod = ModifierWrapper_Mirror(obj, obj.modifiers.new("Mirror", type='MIRROR'))
+    def create_new(obj):
+        bpy.ops.object.modifier_add(type='MIRROR')
+        mod = ModifierWrapper_Mirror(obj, obj.modifiers[-1])
         mod.set_defaults()
         return mod
 
@@ -966,7 +990,7 @@ def toggle_property(o, k): setattr(o, k, not getattr(o, k))
 
 def toggle_screen_header(ctx):
     # print(f'Addon Common Warning: Cannot toggle header visibility (addon_common/common/blender.py: toggle_screen_header)')
-    # print(f'  Skipping while bug exists in Blender 4.0+, see: https://developer.blender.org/T93410')
+    # print(f'  Skipping while bug exists in Blender 3.0+, see: https://developer.blender.org/T93410')
     space = ctx['space_data'] if type(ctx) is dict else get_view3d_space(ctx)
     toggle_property(space, 'show_region_header')
 
@@ -1049,7 +1073,7 @@ def show_blender_popup(message, *, title="Message", icon="INFO", wrap=80):
            GO_LEFT, PLUG, UI, NODE, NODE_SEL,
            FULLSCREEN, SPLITSCREEN, RIGHTARROW_THIN, BORDERMOVE,
            VIEWZOOM, ZOOMIN, ZOOMOUT, ...
-    see: https://git.blender.org/gitweb/gitweb.cgi/blender.git/blob/HEAD:/source/blender/editors/include/UI_icons.h
+    see: https://projects.blender.org/blender/blender/src/branch/main/source/blender/editors/include/UI_icons.hh
     '''  # noqa
 
     if not message: return
@@ -1136,3 +1160,12 @@ def bversion(short=True):
     bver_long = '%03d.%03d.%03d' % (major,minor,rev)
     bver_short = '%d.%02d' % (major, minor)
     return bver_short if short else bver_long
+
+
+def event_modifier_check(event, *, ctrl=None, shift=None, alt=None, oskey=None):
+    if ctrl  is not None and event.ctrl  != ctrl:  return False
+    if shift is not None and event.shift != shift: return False
+    if alt   is not None and event.alt   != alt:   return False
+    if oskey is not None and event.oskey != oskey: return False
+    return True
+
